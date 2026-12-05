@@ -21,3 +21,12 @@ non-JPEG body correctly rejected with 400.
 - `config.h` is gitignored (Wi-Fi password); `config.example.h` is committed.
 - Camera at VGA / JPEG q12, `CAMERA_GRAB_LATEST` so every capture is fresh, PSRAM frame buffers.
 - One SQLite connection per call + WAL mode → safe across Flask/MQTT/bot threads with no ORM.
+
+## 2026-12-05 (Sat) — first flash (cam 2)
+
+- Arduino ESP32 core **3.3.13** (not 4.0.0: brand-new major, same risk that made us skip ESP-IDF 6.0 for
+  the camera driver). Sketch compiles: 1.1 MB / 3 MB app partition.
+- Flash attempt 1 failed (`Invalid head of packet 0x1B`): old firmware's serial logs blocked auto-reset.
+  Fix: hold BOOT, tap RST, release BOOT → board enumerates on its native USB port (COM7), upload OK.
+  After upload, tap RST once to leave download mode.
+- **Pin map confirmed**: `Camera OK. Sensor PID=0x3660`, PSRAM = 8 MB detected. ESP32S3_EYE map works on the FORIOT board.
