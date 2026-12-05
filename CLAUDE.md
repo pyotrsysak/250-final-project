@@ -76,15 +76,19 @@ Clone ESP32-S3-CAM boards vary. **First try the `CAMERA_MODEL_ESP32S3_EYE` pin m
 ```
 
 ### HTTP (images — too big for MQTT)
-`POST /api/frame` — body: raw JPEG. Headers:
+**Server port is 8000** (not 5000 — macOS AirPlay Receiver owns 5000). Server mDNS name: `Ryans-MacBook-Pro-244.local`.
+`POST /api/frame` — body: raw JPEG (must start with `FF D8`, else 400). Headers:
 - `X-Cam-Id`: `1|2|3`
 - `X-Kind`: `start | during | settled | snap | patrol`
 - `X-Preset`: preset index (cam 1 patrol only, else omit)
 - `X-Seq`: monotonically increasing frame counter
-- `X-Captured`, `X-Sent`: counters for bandwidth metrics (frames captured vs frames sent)
+- `X-Captured`, `X-Sent`: cumulative counters since boot for bandwidth metrics (frames captured vs frames sent)
+- Server replies `200 {"ok":true,"frame_id":N}` immediately (YOLO runs async), so a short HTTP timeout (~5 s) is fine.
 
 ### MQTT topics
 - `home/cam/{id}/cmd` ← server: `{"snap":true}`, `{"goto":N}`, `{"patrol":true|false}`, `{"recalibrate":true}`, `{"threshold":0.07}`
+  - On `{"snap":true}`: capture and POST **immediately** with `X-Kind: snap` (Telegram `/snap` waits up to 8 s for it). For cam 1 the server sends `{"goto":N}` first, then `{"snap":true}` — finish the move + settle before snapping.
+  - Broker: Mosquitto on the server laptop, port 1883, no auth (started by `./run_server.sh`).
 - `home/cam/{id}/status` → cam, every 10s: `{"uptime":..,"rssi":..,"captured":..,"sent":..,"heap":..}`
 - `home/events` → server publishes every logged event as JSON
 - `home/laptop/battery` → `{"pct":80,"charging":true}`
