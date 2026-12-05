@@ -207,6 +207,14 @@ def main():
     sent = 0
     t_start = time.time()
 
+    # Status heartbeat every 10 s on its own thread, like the firmware (independent of frame rate)
+    def heartbeat():
+        while True:
+            publish_status(mqtt_client, args.cam_id, captured, sent, time.time() - t_start)
+            time.sleep(10)
+    if mqtt_client:
+        threading.Thread(target=heartbeat, daemon=True).start()
+
     try:
         while True:
             captured += 1
@@ -225,10 +233,6 @@ def main():
             ok = post_frame(jpeg, args.cam_id, kind, seq, captured, sent + 1)
             if ok:
                 sent += 1
-
-            # Publish MQTT status every 10 frames
-            if seq % 5 == 0:
-                publish_status(mqtt_client, args.cam_id, captured, sent, time.time() - t_start)
 
             if args.single:
                 break
