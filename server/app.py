@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 
 # --- Config ---
 HOST = os.getenv('SERVER_HOST', '0.0.0.0')
-PORT = int(os.getenv('SERVER_PORT', 5000))
+PORT = int(os.getenv('SERVER_PORT', 8000))  # not 5000: macOS AirPlay Receiver owns it
 FRAMES_DIR = os.path.join(os.path.dirname(__file__), '..', os.getenv('FRAMES_DIR', 'frames'))
 
 app = Flask(__name__)
@@ -39,6 +39,10 @@ Path(FRAMES_DIR).mkdir(parents=True, exist_ok=True)
 def _init():
     from server.db import init_db
     init_db()
+
+    # Start the YOLO worker (loads + warms up the model in its own thread)
+    from server import pipeline
+    pipeline.start()
 
     # Start MQTT (non-blocking, tolerates missing broker)
     from server.mqtt_bridge import start_mqtt
@@ -70,45 +74,49 @@ def receive_frame():
         X-Sent: total frames sent from device
     Body: raw JPEG bytes
     """
-    cam_id = request.headers.get('X-Cam-Id', '0')
+    try:
+        cam_id = int(request.headers.get('X-Cam-Id', ''))
+        preset = int(request.headers.get('X-Preset', '0') or 0)
+        seq = int(request.headers.get('X-Seq', '0') or 0)
+        captured = int(request.headers.get('X-Captured', '0') or 0)
+        sent = int(request.headers.get('X-Sent', '0') or 0)
+    except ValueError:
+        return jsonify({"error": "bad X-Cam-Id / X-Preset / X-Seq / X-Captured / X-Sent header"}), 400
     kind = request.headers.get('X-Kind', 'unknown')
-    preset = request.headers.get('X-Preset', '0')
-    seq = request.headers.get('X-Seq', '0')
-    captured = request.headers.get('X-Captured', '0')
-    sent = request.headers.get('X-Sent', '0')
 
     jpeg_data = request.get_data()
-    if not jpeg_data:
-        return jsonify({"error": "no image data"}), 400
+    if not jpeg_data or jpeg_data[:2] != b'\xff\xd8':
+        return jsonify({"error": "body is not a JPEG"}), 400
 
-    # Save frame to disk
+    # Save frame to disk (ms timestamp so a restarted camera's seq can't collide)
     ts = time.time()
-    filename = f"cam{cam_id}_{int(ts)}_{seq}.jpg"
+    filename = f"cam{cam_id}_{int(ts * 1000)}_{seq}.jpg"
     filepath = os.path.join(FRAMES_DIR, filename)
     with open(filepath, 'wb') as f:
         f.write(jpeg_data)
 
-    # Insert into database
     from server.db import get_db
     db = get_db()
-    db.execute(
+    cur = db.execute(
         "INSERT INTO frames (cam_id, preset, ts, kind, path) VALUES (?, ?, ?, ?, ?)",
-        (int(cam_id), int(preset), ts, kind, filepath)
+        (cam_id, preset, ts, kind, filepath)
     )
-    # Update camera last_seen
+    frame_id = cur.lastrowid
+    # captured/sent counters from the device → bandwidth-saved metric
     db.execute(
-        "UPDATE cameras SET last_seen=? WHERE id=?",
-        (ts, int(cam_id))
+        "UPDATE cameras SET last_seen=?, captured=?, sent=? WHERE id=?",
+        (ts, captured, sent, cam_id)
     )
     db.commit()
-    frame_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
     db.close()
 
-    log.info(f"[frame] cam={cam_id} kind={kind} preset={preset} seq={seq} → {filename} (frame_id={frame_id})")
+    log.info(f"[frame] cam={cam_id} kind={kind} preset={preset} seq={seq} "
+             f"{len(jpeg_data) // 1024}KB → {filename} (frame_id={frame_id})")
 
-    # TODO (M2): Run YOLO detection here
-    # TODO (M5): Zone/baseline processing here
-    # TODO (M6): Rules checks here
+    # YOLO / zones / rules happen in the background worker (server/pipeline.py)
+    from server import pipeline
+    pipeline.submit({"id": frame_id, "cam_id": cam_id, "preset": preset,
+                     "kind": kind, "path": filepath, "ts": ts})
 
     return jsonify({"ok": True, "frame_id": frame_id, "filename": filename}), 200
 
@@ -118,35 +126,8 @@ def receive_frame():
 # ============================================================
 @app.route('/')
 def dashboard():
-    """Main dashboard — latest frames per camera."""
-    from server.db import get_db
-    db = get_db()
-
-    cameras = []
-    for cam_id in [1, 2, 3]:
-        cam = db.execute("SELECT * FROM cameras WHERE id=?", (cam_id,)).fetchone()
-        latest_frame = db.execute(
-            "SELECT * FROM frames WHERE cam_id=? ORDER BY ts DESC LIMIT 1",
-            (cam_id,)
-        ).fetchone()
-        frame_data = None
-        if latest_frame:
-            frame_data = dict(latest_frame)
-            frame_data['filename'] = os.path.basename(frame_data['path'])
-        cameras.append({
-            "id": cam_id,
-            "name": dict(cam)['name'] if cam else f"cam{cam_id}",
-            "last_seen": dict(cam)['last_seen'] if cam else None,
-            "rssi": dict(cam)['rssi'] if cam else None,
-            "latest_frame": frame_data,
-        })
-
-    events = db.execute(
-        "SELECT * FROM events ORDER BY ts DESC LIMIT 20"
-    ).fetchall()
-    db.close()
-
-    return render_template('index.html', cameras=cameras, events=[dict(e) for e in events])
+    """Live view. The page itself is static; JS polls /api/live every second."""
+    return render_template('index.html', page='live', events=[])
 
 
 @app.route('/zones')
@@ -227,6 +208,55 @@ def get_events():
         ).fetchall()
     db.close()
     return jsonify([dict(r) for r in rows])
+
+
+# ============================================================
+# API: live view (polled by the dashboard every second)
+# ============================================================
+ONLINE_WINDOW_S = 30   # camera counts as online if heard from (HTTP or MQTT) within this
+
+
+@app.route('/api/live', methods=['GET'])
+def api_live():
+    from server.db import get_db
+    from server import pipeline, rules
+    now = time.time()
+    db = get_db()
+    out = []
+    for cam in db.execute("SELECT * FROM cameras ORDER BY id").fetchall():
+        cam = dict(cam)
+        # Prefer the latest frame YOLO has finished with, so boxes match the image
+        row = db.execute(
+            "SELECT * FROM frames WHERE cam_id=? AND yolo_json != '{}' ORDER BY ts DESC LIMIT 1",
+            (cam['id'],)).fetchone() or db.execute(
+            "SELECT * FROM frames WHERE cam_id=? ORDER BY ts DESC LIMIT 1",
+            (cam['id'],)).fetchone()
+        frame = None
+        if row:
+            yolo = json.loads(row['yolo_json'] or '{}')
+            frame = {
+                "id": row['id'], "url": f"/frames/{os.path.basename(row['path'])}",
+                "ts": row['ts'], "kind": row['kind'], "preset": row['preset'],
+                "person_present": bool(row['person_present']),
+                "detections": yolo.get('detections', []),
+                "img_w": yolo.get('img_w'), "img_h": yolo.get('img_h'),
+                "inference_ms": yolo.get('inference_ms'),
+            }
+        zones = [dict(z) for z in db.execute(
+            "SELECT id, name, preset, x, y, w, h, take_with_items FROM zones WHERE cam_id=?",
+            (cam['id'],)).fetchall()]
+        frames_1m = db.execute(
+            "SELECT COUNT(*) FROM frames WHERE cam_id=? AND ts > ?", (cam['id'], now - 60)).fetchone()[0]
+        out.append({
+            **cam,
+            "online": bool(cam['last_seen'] and now - cam['last_seen'] < ONLINE_WINDOW_S),
+            "frames_last_min": frames_1m,
+            "frame": frame,
+            "zones": zones,
+        })
+    db.close()
+    return jsonify({"server_ts": now, "away": rules.is_away(),
+                    "queue_depth": pipeline.queue_depth(), "cameras": out})
 
 
 # ============================================================

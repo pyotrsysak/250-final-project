@@ -28,7 +28,7 @@ try:
 except ImportError:
     HAS_MQTT = False
 
-SERVER_URL = os.getenv('FAKE_CAM_SERVER', 'http://localhost:5000')
+SERVER_URL = os.getenv('FAKE_CAM_SERVER', 'http://localhost:8000')
 MQTT_BROKER = os.getenv('MQTT_BROKER', 'localhost')
 MQTT_PORT = int(os.getenv('MQTT_PORT', 1883))
 
@@ -140,6 +140,7 @@ def publish_status(mqtt_client, cam_id, captured, sent, uptime):
 
 
 def main():
+    global SERVER_URL
     parser = argparse.ArgumentParser(description='Fake camera node for testing')
     parser.add_argument('--cam-id', type=int, default=1, help='Camera ID (1, 2, or 3)')
     parser.add_argument('--server', type=str, default=SERVER_URL, help='Server URL')
@@ -151,7 +152,6 @@ def main():
     parser.add_argument('--no-mqtt', action='store_true', help='Disable MQTT status publishing')
     args = parser.parse_args()
 
-    global SERVER_URL
     SERVER_URL = args.server
 
     # Set up MQTT

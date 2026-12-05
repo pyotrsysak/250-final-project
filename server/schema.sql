@@ -4,7 +4,11 @@ CREATE TABLE IF NOT EXISTS cameras (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     last_seen REAL,
-    rssi INTEGER
+    rssi INTEGER,
+    captured INTEGER DEFAULT 0,   -- frames captured on device (from X-Captured / MQTT status)
+    sent INTEGER DEFAULT 0,       -- frames actually sent (X-Sent) → bandwidth saved = 1 - sent/captured
+    uptime INTEGER,
+    heap INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS zones (
@@ -69,6 +73,12 @@ CREATE TABLE IF NOT EXISTS metrics (
     name TEXT NOT NULL,
     value REAL NOT NULL
 );
+
+-- Indexes for the queries the dashboard/rules run constantly
+CREATE INDEX IF NOT EXISTS idx_frames_cam_ts ON frames(cam_id, preset, ts);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_zone_states_zone_ts ON zone_states(zone_id, ts);
+CREATE INDEX IF NOT EXISTS idx_metrics_name_ts ON metrics(name, ts);
 
 -- Seed the 3 cameras
 INSERT OR IGNORE INTO cameras (id, name) VALUES (1, 'cam1');

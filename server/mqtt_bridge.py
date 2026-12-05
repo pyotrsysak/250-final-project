@@ -46,8 +46,10 @@ def _on_message(client, userdata, msg, properties=None):
             from server.db import get_db
             db = get_db()
             db.execute(
-                "UPDATE cameras SET last_seen=?, rssi=? WHERE id=?",
-                (time.time(), payload.get('rssi'), int(cam_id))
+                "UPDATE cameras SET last_seen=?, rssi=?, uptime=?, heap=?, "
+                "captured=COALESCE(?, captured), sent=COALESCE(?, sent) WHERE id=?",
+                (time.time(), payload.get('rssi'), payload.get('uptime'), payload.get('heap'),
+                 payload.get('captured'), payload.get('sent'), int(cam_id))
             )
             db.commit()
             db.close()

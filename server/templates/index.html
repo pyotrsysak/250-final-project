@@ -9,93 +9,167 @@
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #1a1a2e; color: #e0e0e0; padding: 20px; }
         h1 { color: #e94560; margin-bottom: 5px; }
-        .subtitle { color: #888; margin-bottom: 20px; font-size: 14px; }
+        .subtitle { color: #888; margin-bottom: 20px; font-size: 14px; display: flex; gap: 16px; align-items: center; }
+        .pill { font-size: 12px; padding: 2px 10px; border-radius: 10px; background: #0f3460; color: #9ab; }
+        .pill.away { background: #6a2d2d; color: #f3b0b0; }
+        .pill.home { background: #2d6a4f; color: #95d5b2; }
         nav { margin-bottom: 20px; }
         nav a { color: #e94560; text-decoration: none; margin-right: 15px; font-weight: 500; }
-        nav a:hover { text-decoration: underline; }
-        .cameras { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 15px; margin-bottom: 30px; }
+        nav a.active { text-decoration: underline; }
+        .cameras { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 15px; margin-bottom: 30px; }
         .cam-card { background: #16213e; border-radius: 8px; overflow: hidden; border: 1px solid #0f3460; }
         .cam-header { padding: 10px 15px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #0f3460; }
         .cam-name { font-weight: 600; }
         .cam-status { font-size: 12px; padding: 2px 8px; border-radius: 10px; }
         .cam-status.online { background: #2d6a4f; color: #95d5b2; }
         .cam-status.offline { background: #6a2d2d; color: #d59595; }
-        .cam-frame { width: 100%; aspect-ratio: 4/3; background: #0a0a1a; display: flex; align-items: center; justify-content: center; }
-        .cam-frame img { width: 100%; height: 100%; object-fit: contain; }
-        .cam-frame .no-frame { color: #555; font-size: 14px; }
-        .cam-info { padding: 8px 15px; font-size: 12px; color: #888; }
-        .events-section { margin-top: 20px; }
+        .cam-frame { position: relative; background: #0a0a1a; min-height: 120px; }
+        .cam-frame img { width: 100%; height: auto; display: block; }
+        .cam-frame svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+        .cam-frame .no-frame { color: #555; font-size: 14px; padding: 60px 0; text-align: center; }
+        .cam-info { padding: 8px 15px; font-size: 12px; color: #888; line-height: 1.6; }
+        .cam-info b { color: #ccc; font-weight: 500; }
+        .person-flag { color: #ff6b6b; font-weight: 600; }
         .events-section h2 { color: #e94560; margin-bottom: 10px; font-size: 18px; }
         .event-row { background: #16213e; padding: 8px 15px; border-radius: 4px; margin-bottom: 5px; font-size: 13px; display: flex; gap: 15px; }
         .event-type { color: #e94560; font-weight: 600; min-width: 120px; }
-        .event-time { color: #666; min-width: 80px; }
+        .event-time { color: #666; min-width: 150px; }
         .empty { color: #555; font-style: italic; }
-        .refresh-note { color: #555; font-size: 12px; margin-top: 10px; }
+        .footer { color: #555; font-size: 12px; margin-top: 10px; }
     </style>
 </head>
 <body>
     <h1>Did I Forget It?</h1>
-    <p class="subtitle">3-Camera Home Monitor</p>
+    <p class="subtitle">
+        3-Camera Home Monitor
+        <span id="mode" class="pill">…</span>
+        <span id="queue" class="pill">queue: –</span>
+    </p>
 
     <nav>
-        <a href="/">Live</a>
-        <a href="/zones">Zones</a>
-        <a href="/events">Events</a>
-        <a href="/metrics">Metrics</a>
+        <a href="/" class="{{ 'active' if page == 'live' }}">Live</a>
+        <a href="/zones" class="{{ 'active' if page == 'zones' }}">Zones</a>
+        <a href="/events" class="{{ 'active' if page == 'events' }}">Events</a>
+        <a href="/metrics" class="{{ 'active' if page == 'metrics' }}">Metrics</a>
     </nav>
 
-    <div class="cameras">
-        {% for cam in cameras %}
-        <div class="cam-card">
-            <div class="cam-header">
-                <span class="cam-name">{{ cam.name }}</span>
-                {% if cam.last_seen %}
-                <span class="cam-status online">online</span>
-                {% else %}
-                <span class="cam-status offline">offline</span>
-                {% endif %}
-            </div>
-            <div class="cam-frame">
-                {% if cam.latest_frame %}
-                <img src="/frames/{{ cam.latest_frame.filename }}" alt="{{ cam.name }}">
-                {% else %}
-                <span class="no-frame">No frames yet</span>
-                {% endif %}
-            </div>
-            <div class="cam-info">
-                {% if cam.last_seen %}
-                RSSI: {{ cam.rssi or '?' }} dBm
-                {% else %}
-                Waiting for first frame...
-                {% endif %}
-            </div>
-        </div>
-        {% endfor %}
-    </div>
-
-    {% if events %}
+{% if page == 'live' %}
+    <div class="cameras" id="cameras"></div>
     <div class="events-section">
         <h2>Recent Events</h2>
+        <div id="events"><p class="empty">Loading…</p></div>
+    </div>
+    <p class="footer">Live — polling every 1s. <span style="color:#ff6b6b">■</span> person
+        <span style="color:#4dabf7">■</span> object <span style="color:#ffd43b">■</span> zone</p>
+
+    <script>
+    const fmtAgo = (ts, now) => {
+        if (!ts) return 'never';
+        const s = Math.max(0, Math.round(now - ts));
+        return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`;
+    };
+    const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+
+    function overlay(cam) {
+        const f = cam.frame;
+        if (!f || !f.img_w) return '';
+        const W = f.img_w, H = f.img_h, parts = [];
+        for (const z of cam.zones.filter(z => z.preset === f.preset)) {
+            parts.push(`<rect x="${z.x * W}" y="${z.y * H}" width="${z.w * W}" height="${z.h * H}"
+                fill="none" stroke="#ffd43b" stroke-width="${W / 320}" stroke-dasharray="${W / 80}"/>
+                <text x="${z.x * W + 4}" y="${z.y * H + W / 32}" fill="#ffd43b" font-size="${W / 36}">${esc(z.name)}</text>`);
+        }
+        for (const d of f.detections) {
+            const [x1, y1, x2, y2] = d.bbox, c = d.class === 'person' ? '#ff6b6b' : '#4dabf7';
+            parts.push(`<rect x="${x1}" y="${y1}" width="${x2 - x1}" height="${y2 - y1}" fill="none" stroke="${c}" stroke-width="${W / 240}"/>
+                <text x="${x1 + 3}" y="${Math.max(y1 - 4, W / 36)}" fill="${c}" font-size="${W / 36}" font-weight="600">${esc(d.class)} ${d.confidence.toFixed(2)}</text>`);
+        }
+        return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${parts.join('')}</svg>`;
+    }
+
+    function camCard(cam, now) {
+        const f = cam.frame;
+        const saved = cam.captured > 0 ? `${Math.round(100 * (1 - cam.sent / cam.captured))}%` : '–';
+        const objs = f ? f.detections.map(d => d.class).join(', ') || 'nothing' : '–';
+        return `<div class="cam-card">
+            <div class="cam-header">
+                <span class="cam-name">${esc(cam.name)}</span>
+                <span class="cam-status ${cam.online ? 'online' : 'offline'}">${cam.online ? 'online' : 'offline'}</span>
+            </div>
+            <div class="cam-frame">${f
+                ? `<img src="${f.url}" alt="${esc(cam.name)}">${overlay(cam)}`
+                : '<div class="no-frame">No frames yet</div>'}</div>
+            <div class="cam-info">
+                ${f ? `<b>${esc(f.kind)}</b> frame #${f.id} · ${fmtAgo(f.ts, now)}${f.preset ? ` · preset ${f.preset}` : ''}
+                    · YOLO ${f.inference_ms ?? '–'}ms ${f.person_present ? '· <span class="person-flag">PERSON</span>' : ''}<br>
+                    Sees: ${esc(objs)}<br>` : ''}
+                Last seen ${fmtAgo(cam.last_seen, now)} · RSSI ${cam.rssi ?? '?'} dBm · ${cam.frames_last_min} frames/min
+                · sent ${cam.sent}/${cam.captured} (saved ${saved})
+            </div>
+        </div>`;
+    }
+
+    // Only swap an <img> when the frame actually changes, so the page doesn't flicker.
+    const lastFrameId = {};
+    async function refresh() {
+        try {
+            const r = await fetch('/api/live');
+            const data = await r.json();
+            const mode = document.getElementById('mode');
+            mode.textContent = data.away ? 'AWAY MODE' : 'home';
+            mode.className = 'pill ' + (data.away ? 'away' : 'home');
+            document.getElementById('queue').textContent = `YOLO queue: ${data.queue_depth}`;
+
+            const box = document.getElementById('cameras');
+            const changed = data.cameras.some(c => (c.frame?.id ?? null) !== (lastFrameId[c.id] ?? null))
+                || box.children.length !== data.cameras.length;
+            if (changed) {
+                box.innerHTML = data.cameras.map(c => camCard(c, data.server_ts)).join('');
+                data.cameras.forEach(c => lastFrameId[c.id] = c.frame?.id ?? null);
+            } else {
+                // just refresh the text lines ("3s ago", RSSI, counters)
+                data.cameras.forEach((c, i) => {
+                    const tmp = document.createElement('div');
+                    tmp.innerHTML = camCard(c, data.server_ts);
+                    box.children[i].querySelector('.cam-info').innerHTML = tmp.querySelector('.cam-info').innerHTML;
+                    box.children[i].querySelector('.cam-status').outerHTML = tmp.querySelector('.cam-status').outerHTML;
+                });
+            }
+        } catch (e) { console.error(e); }
+    }
+
+    async function refreshEvents() {
+        try {
+            const evs = await (await fetch('/api/events?limit=15')).json();
+            document.getElementById('events').innerHTML = evs.length ? evs.map(e => `
+                <div class="event-row">
+                    <span class="event-type">${esc(e.type)}</span>
+                    <span class="event-time">${new Date(e.ts * 1000).toLocaleTimeString()}</span>
+                    <span>${e.item ? esc(e.item) : ''} ${e.zone_id ? 'zone ' + e.zone_id : ''}</span>
+                </div>`).join('') : '<p class="empty">No events yet.</p>';
+        } catch (e) { console.error(e); }
+    }
+
+    refresh(); refreshEvents();
+    setInterval(refresh, 1000);
+    setInterval(refreshEvents, 5000);
+    </script>
+
+{% elif page == 'events' %}
+    <div class="events-section">
+        <h2>Events</h2>
         {% for event in events %}
         <div class="event-row">
             <span class="event-type">{{ event.type }}</span>
             <span class="event-time">{{ event.ts | int }}</span>
             <span>{% if event.item %}{{ event.item }}{% endif %} {% if event.zone_id %}zone {{ event.zone_id }}{% endif %}</span>
         </div>
+        {% else %}
+        <p class="empty">No events yet.</p>
         {% endfor %}
     </div>
-    {% else %}
-    <div class="events-section">
-        <h2>Recent Events</h2>
-        <p class="empty">No events yet. Send some frames to get started.</p>
-    </div>
-    {% endif %}
-
-    <p class="refresh-note">Auto-refresh every 5s</p>
-
-    <script>
-        // Auto-refresh the page every 5 seconds
-        setTimeout(() => location.reload(), 5000);
-    </script>
+{% else %}
+    <p class="empty">{{ page | capitalize }} page — coming in a later milestone (zones: M5, metrics: M8).</p>
+{% endif %}
 </body>
 </html>

@@ -23,3 +23,6 @@ frames/
 
 # macOS
 .DS_Store
+
+# YOLO weights (auto-downloaded on first run)
+*.pt
