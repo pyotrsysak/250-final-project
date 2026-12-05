@@ -1,9 +1,10 @@
-# Environment
+# Secrets
 .env
-venv/
-.venv/
+firmware/cam_node/config.h
 
 # Python
+venv/
+.venv/
 __pycache__/
 *.pyc
 *.pyo
@@ -11,18 +12,18 @@ __pycache__/
 dist/
 build/
 
-# Project data
+# Runtime data (frames, sqlite db, yolo weights)
 frames/
+data/
 *.db
+*.db-wal
+*.db-shm
+*.pt
 
-# IDE
+# OS / editors
+.DS_Store
+Thumbs.db
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# macOS
-.DS_Store
-
-# YOLO weights (auto-downloaded on first run)
-*.pt

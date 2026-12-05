@@ -1,251 +1,227 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
+"""Simulated camera node. Speaks the exact same HTTP + MQTT protocol as the ESP32 firmware, so the
+server can be built and tested before (or without) hardware. (Merged from both partners' versions.)
 
-"""Fake camera node — simulates an ESP32-S3-CAM for server testing.
+Sources:   (default)           laptop webcam via OpenCV (--webcam N picks the device)
+           --folder imgs/      loop over JPEGs in a folder
+           --test-pattern      generated image, no camera needed
+Modes:     --mode periodic     POST every --interval s as --kind (default settled)
+           --mode change       same IDLE -> MOTION -> SETTLING state machine as the M4 firmware
+                               (start / during <=1fps / settled), on an 80x60 grayscale diff
+MQTT:      subscribes to home/cam/{id}/cmd and answers {"snap":true} with an immediate kind=snap
+           frame (Telegram /snap); publishes home/cam/{id}/status every 10 s like the firmware.
 
-Usage:
-    python tools/fake_cam.py                    # webcam mode, cam_id=1
-    python tools/fake_cam.py --cam-id 2         # webcam as cam 2
-    python tools/fake_cam.py --folder test_imgs  # post images from a folder
-    python tools/fake_cam.py --single            # capture and send one frame, then exit
-    python tools/fake_cam.py --interval 3600     # idle; only sends when /snap asks (MQTT)
-
-Posts JPEGs to the server using the same HTTP protocol as the real cameras.
-Optionally publishes MQTT status messages.
+Examples:
+  python tools/fake_cam.py --cam 3 --mode change                 # webcam, realistic motion/settle
+  python tools/fake_cam.py --cam 2 --folder samples/ --interval 2
+  python tools/fake_cam.py --cam 2 --test-pattern --single       # one frame, no camera
+  python tools/fake_cam.py --cam 2 --interval 3600               # idle; only sends when /snap asks
 """
 
 import argparse
-import io
-import os
-import sys
-import time
 import glob
+import itertools
 import json
+import os
+import threading
+import time
+
+import cv2
+import numpy as np
 import requests
 
-# MQTT is optional — don't crash if paho isn't installed or broker is down
 try:
     import paho.mqtt.client as mqtt
     HAS_MQTT = True
 except ImportError:
     HAS_MQTT = False
 
-SERVER_URL = os.getenv('FAKE_CAM_SERVER', 'http://localhost:8000')
 MQTT_BROKER = os.getenv('MQTT_BROKER', 'localhost')
 MQTT_PORT = int(os.getenv('MQTT_PORT', 1883))
 
-
-def capture_webcam_frame():
-    """Capture a single JPEG frame from the laptop webcam."""
-    try:
-        import cv2
-    except ImportError:
-        print("ERROR: opencv-python not installed. Run: pip install opencv-python")
-        print("Or use --folder mode with existing images.")
-        sys.exit(1)
-
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        print("ERROR: Could not open webcam.")
-        sys.exit(1)
-
-    ret, frame = cap.read()
-    cap.release()
-
-    if not ret:
-        print("ERROR: Could not read frame from webcam.")
-        sys.exit(1)
-
-    _, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    return jpeg.tobytes()
+# Same defaults as firmware config.h — keep in sync
+PIXEL_DELTA = 25      # per-pixel abs diff (0..255) to count as "changed"
+CHANGE_FRAC = 0.07    # fraction of changed pixels => motion
+SETTLE_S = 2.0        # quiet this long => settled
+DURING_MIN_S = 1.0    # at most 1 fps "during" frames
 
 
-def load_images_from_folder(folder):
-    """Yield JPEG bytes from all images in a folder, looping."""
-    patterns = ['*.jpg', '*.jpeg', '*.png']
-    files = []
-    for p in patterns:
-        files.extend(sorted(glob.glob(os.path.join(folder, p))))
-    if not files:
-        print(f"ERROR: No images found in {folder}")
-        sys.exit(1)
-    print(f"[fake_cam] Found {len(files)} images in {folder}")
+# ---------------------------------------------------------------- image sources (BGR numpy)
+def test_pattern():
     while True:
-        for f in files:
-            with open(f, 'rb') as fh:
-                yield fh.read()
+        img = np.full((480, 640, 3), (60, 30, 30), np.uint8)
+        for x in range(0, 640, 80):
+            cv2.line(img, (x, 0), (x, 480), (80, 50, 50), 1)
+        for y in range(0, 480, 60):
+            cv2.line(img, (0, y), (640, y), (80, 50, 50), 1)
+        cv2.rectangle(img, (200, 150), (440, 330), (96, 69, 233), 2)
+        cv2.putText(img, f"FAKE CAM {time.strftime('%H:%M:%S')}", (215, 245),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (96, 69, 233), 2)
+        yield img
 
 
-def generate_test_jpeg():
-    """Generate a simple test JPEG (colored rectangle) without needing a webcam or image files."""
-    from PIL import Image, ImageDraw, ImageFont
-    img = Image.new('RGB', (640, 480), color=(30, 30, 60))
-    draw = ImageDraw.Draw(img)
-    # Draw a grid and timestamp
-    for x in range(0, 640, 80):
-        draw.line([(x, 0), (x, 480)], fill=(50, 50, 80))
-    for y in range(0, 480, 60):
-        draw.line([(0, y), (640, y)], fill=(50, 50, 80))
-    ts = time.strftime('%H:%M:%S')
-    draw.text((240, 220), f"FAKE CAM {ts}", fill=(233, 69, 96))
-    draw.rectangle([200, 150, 440, 330], outline=(233, 69, 96), width=2)
-
-    buf = io.BytesIO()
-    img.save(buf, format='JPEG', quality=85)
-    return buf.getvalue()
-
-
-def post_frame(jpeg_bytes, cam_id, kind, seq, captured, sent, preset=0):
-    """POST a JPEG frame to the server."""
-    headers = {
-        'Content-Type': 'image/jpeg',
-        'X-Cam-Id': str(cam_id),
-        'X-Kind': kind,
-        'X-Preset': str(preset),
-        'X-Seq': str(seq),
-        'X-Captured': str(captured),
-        'X-Sent': str(sent),
-    }
-    url = f"{SERVER_URL}/api/frame"
-    try:
-        resp = requests.post(url, data=jpeg_bytes, headers=headers, timeout=10)
-        if resp.ok:
-            data = resp.json()
-            print(f"[fake_cam] Posted frame #{seq} → {data.get('filename', '?')}")
-        else:
-            print(f"[fake_cam] Server error: {resp.status_code} {resp.text[:200]}")
-        return resp.ok
-    except requests.ConnectionError:
-        print(f"[fake_cam] Cannot connect to {url}. Is the server running?")
-        return False
-    except Exception as e:
-        print(f"[fake_cam] Error: {e}")
-        return False
+def frames_from(args):
+    if args.test_pattern:
+        yield from test_pattern()
+    elif args.folder:
+        paths = sorted(glob.glob(f"{args.folder}/*.jpg") + glob.glob(f"{args.folder}/*.jpeg")
+                       + glob.glob(f"{args.folder}/*.png"))
+        if not paths:
+            raise SystemExit(f"no images in {args.folder}")
+        print(f"[fake_cam] Found {len(paths)} images in {args.folder}")
+        for p in itertools.cycle(paths):
+            yield cv2.imread(p)
+    else:
+        cap = cv2.VideoCapture(args.webcam)
+        if not cap.isOpened():
+            raise SystemExit("Could not open webcam (macOS: allow camera access for your terminal app), "
+                             "or use --folder / --test-pattern.")
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        while True:
+            ok, img = cap.read()
+            if not ok:
+                raise SystemExit("webcam read failed")
+            yield img
 
 
-def publish_status(mqtt_client, cam_id, captured, sent, uptime):
-    """Publish a status message via MQTT."""
-    if mqtt_client is None:
-        return
-    payload = {
-        "uptime": int(uptime),
-        "rssi": -45,  # fake strong signal
-        "captured": captured,
-        "sent": sent,
-        "heap": 200000,
-    }
-    topic = f"home/cam/{cam_id}/status"
-    try:
-        mqtt_client.publish(topic, json.dumps(payload))
-    except Exception:
-        pass
+def small_gray(img):
+    g = cv2.cvtColor(cv2.resize(img, (80, 60), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(g, (3, 3), 0)
 
 
-def main():
-    global SERVER_URL
-    parser = argparse.ArgumentParser(description='Fake camera node for testing')
-    parser.add_argument('--cam-id', type=int, default=1, help='Camera ID (1, 2, or 3)')
-    parser.add_argument('--server', type=str, default=SERVER_URL, help='Server URL')
-    parser.add_argument('--folder', type=str, help='Folder of images to send (loops)')
-    parser.add_argument('--interval', type=float, default=2.0, help='Seconds between frames')
-    parser.add_argument('--kind', type=str, default='settled', help='Frame kind (start/during/settled/snap)')
-    parser.add_argument('--single', action='store_true', help='Send one frame and exit')
-    parser.add_argument('--test-pattern', action='store_true', help='Use generated test image (no webcam needed)')
-    parser.add_argument('--no-mqtt', action='store_true', help='Disable MQTT status publishing')
-    args = parser.parse_args()
+# ---------------------------------------------------------------- camera node
+class Cam:
+    def __init__(self, args):
+        self.args = args
+        self.url = args.server.rstrip("/") + "/api/frame"
+        self.seq = 0
+        self.captured = 0
+        self.sent = 0
+        self.t_start = time.time()
+        self.snap_requested = threading.Event()
+        self.mqtt = None
 
-    SERVER_URL = args.server
-
-    # Set up MQTT — publish status, and obey commands on home/cam/{id}/cmd like the real firmware
-    import threading
-    snap_requested = threading.Event()
-    cmd_topic = f"home/cam/{args.cam_id}/cmd"
-
-    def on_connect(client, userdata, flags, reason_code, properties=None):
-        client.subscribe(cmd_topic)
-        print(f"[fake_cam] Listening for commands on {cmd_topic}")
-
-    def on_message(client, userdata, msg):
+    def post(self, img, kind):
+        ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        self.seq += 1
+        headers = {
+            "Content-Type": "image/jpeg",
+            "X-Cam-Id": str(self.args.cam),
+            "X-Kind": kind,
+            "X-Seq": str(self.seq),
+            "X-Captured": str(self.captured),
+            "X-Sent": str(self.sent + 1),
+        }
         try:
-            cmd = json.loads(msg.payload.decode())
-        except ValueError:
-            print(f"[fake_cam] Ignoring non-JSON command: {msg.payload!r}")
+            r = requests.post(self.url, data=jpg.tobytes(), headers=headers, timeout=5)
+            if r.ok:
+                self.sent += 1
+            print(f"{time.strftime('%H:%M:%S')} {kind:8s} seq={self.seq} -> {r.status_code} {r.text.strip()}",
+                  flush=True)
+        except requests.RequestException as e:
+            print(f"{time.strftime('%H:%M:%S')} POST failed: {e}", flush=True)
+
+    # --- MQTT: commands in, status heartbeat out (like the firmware)
+    def start_mqtt(self):
+        if not HAS_MQTT or self.args.no_mqtt:
             return
-        print(f"[fake_cam] Command: {cmd}")
-        if cmd.get("snap"):
-            snap_requested.set()
-        # goto / patrol / recalibrate / threshold: nothing to do on a fake camera
+        cmd_topic = f"home/cam/{self.args.cam}/cmd"
 
-    mqtt_client = None
-    if HAS_MQTT and not args.no_mqtt:
+        def on_connect(client, userdata, flags, reason_code, properties=None):
+            client.subscribe(cmd_topic)
+            print(f"[fake_cam] Listening for commands on {cmd_topic}", flush=True)
+
+        def on_message(client, userdata, msg):
+            try:
+                cmd = json.loads(msg.payload.decode())
+            except ValueError:
+                print(f"[fake_cam] Ignoring non-JSON command: {msg.payload!r}")
+                return
+            print(f"[fake_cam] Command: {cmd}", flush=True)
+            if cmd.get("snap"):
+                self.snap_requested.set()
+            # goto / patrol / recalibrate / threshold: nothing to do on a fake camera
+
         try:
-            mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-            mqtt_client.on_connect = on_connect
-            mqtt_client.on_message = on_message
-            mqtt_client.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
-            mqtt_client.loop_start()
-            print(f"[fake_cam] MQTT connected to {MQTT_BROKER}:{MQTT_PORT}")
+            c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+            c.on_connect, c.on_message = on_connect, on_message
+            c.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
+            c.loop_start()
+            self.mqtt = c
+            print(f"[fake_cam] MQTT connected to {MQTT_BROKER}:{MQTT_PORT}", flush=True)
         except Exception as e:
             print(f"[fake_cam] MQTT not available ({e}), continuing without it.")
-            mqtt_client = None
+            return
 
-    # Set up image source
-    if args.folder:
-        source = load_images_from_folder(args.folder)
-        source_name = f"folder:{args.folder}"
-    elif args.test_pattern:
-        source = None
-        source_name = "test-pattern"
-    else:
-        source = None
-        source_name = "webcam"
-
-    print(f"[fake_cam] cam_id={args.cam_id}, source={source_name}, interval={args.interval}s")
-    print(f"[fake_cam] Posting to {SERVER_URL}/api/frame")
-
-    seq = 0
-    captured = 0
-    sent = 0
-    t_start = time.time()
-
-    # Status heartbeat every 10 s on its own thread, like the firmware (independent of frame rate)
-    def heartbeat():
-        while True:
-            publish_status(mqtt_client, args.cam_id, captured, sent, time.time() - t_start)
-            time.sleep(10)
-    if mqtt_client:
+        def heartbeat():
+            while True:
+                status = {"uptime": int(time.time() - self.t_start), "rssi": -45,  # fake strong signal
+                          "captured": self.captured, "sent": self.sent, "heap": 200000}
+                c.publish(f"home/cam/{self.args.cam}/status", json.dumps(status))
+                time.sleep(10)
         threading.Thread(target=heartbeat, daemon=True).start()
 
-    try:
-        while True:
-            captured += 1
 
-            # Get image bytes
-            if args.folder and source:
-                jpeg = next(source)
-            elif args.test_pattern:
-                jpeg = generate_test_jpeg()
+# ---------------------------------------------------------------- modes
+def run_periodic(cam, args):
+    for img in frames_from(args):
+        cam.captured += 1
+        kind = "snap" if cam.snap_requested.is_set() else args.kind
+        cam.snap_requested.clear()
+        cam.post(img, kind)
+        if args.single:
+            return
+        cam.snap_requested.wait(args.interval)   # sleep, but wake immediately on a snap command
+
+
+def run_change(cam, args):
+    state, prev, last_change, last_during = "IDLE", None, 0.0, 0.0
+    for img in frames_from(args):
+        cam.captured += 1
+        now = time.time()
+        if cam.snap_requested.is_set():
+            cam.snap_requested.clear()
+            cam.post(img, "snap")
+        g = small_gray(img)
+        frac = 0.0 if prev is None else float(np.mean(cv2.absdiff(g, prev) > PIXEL_DELTA))
+        prev = g
+        moving = frac > CHANGE_FRAC
+        if state == "IDLE" and moving:
+            state, last_change, last_during = "MOTION", now, now
+            cam.post(img, "start")
+        elif state in ("MOTION", "SETTLING"):
+            if moving:
+                state, last_change = "MOTION", now
+                if now - last_during >= DURING_MIN_S:
+                    last_during = now
+                    cam.post(img, "during")
             else:
-                jpeg = capture_webcam_frame()
+                state = "SETTLING"
+                if now - last_change >= SETTLE_S:
+                    state = "IDLE"
+                    cam.post(img, "settled")
+        time.sleep(0.1)  # ~10 fps capture, like the ESP32 loop
 
-            seq += 1
-            kind = "snap" if snap_requested.is_set() else args.kind
-            snap_requested.clear()
-            ok = post_frame(jpeg, args.cam_id, kind, seq, captured, sent + 1)
-            if ok:
-                sent += 1
 
-            if args.single:
-                break
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Fake camera node for testing")
+    ap.add_argument("--server", default=os.getenv('FAKE_CAM_SERVER', "http://localhost:8000"))
+    ap.add_argument("--cam", "--cam-id", dest="cam", type=int, default=3, help="camera id 1-3")
+    ap.add_argument("--webcam", type=int, default=0, help="OpenCV webcam index")
+    ap.add_argument("--folder", help="folder of images to loop over")
+    ap.add_argument("--test-pattern", action="store_true", help="generated image, no camera needed")
+    ap.add_argument("--mode", choices=["periodic", "change"], default="periodic")
+    ap.add_argument("--interval", type=float, default=2.0, help="periodic mode: seconds between frames")
+    ap.add_argument("--kind", default="settled", help="periodic mode: X-Kind to send")
+    ap.add_argument("--single", action="store_true", help="periodic mode: send one frame and exit")
+    ap.add_argument("--no-mqtt", action="store_true")
+    a = ap.parse_args()
 
-            # Sleep until the next frame is due, but wake immediately on a snap command
-            snap_requested.wait(args.interval)
-
+    c = Cam(a)
+    c.start_mqtt()
+    print(f"[fake_cam] cam={a.cam} mode={a.mode} → {c.url}", flush=True)
+    try:
+        (run_change if a.mode == "change" else run_periodic)(c, a)
     except KeyboardInterrupt:
-        print(f"\n[fake_cam] Stopped. Sent {sent}/{captured} frames.")
-    finally:
-        if mqtt_client:
-            mqtt_client.loop_stop()
-
-
-if __name__ == '__main__':
-    main()
+        print(f"\n[fake_cam] Stopped. Sent {c.sent}/{c.captured} frames.")
