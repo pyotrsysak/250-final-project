@@ -1,0 +1,39 @@
+<!-- Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team. -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Did I Forget It?</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 16px; background: #111; color: #eee; }
+  h1 { font-size: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+  .cam { background: #1c1c1c; border-radius: 8px; padding: 8px; }
+  .cam img { width: 100%; border-radius: 4px; background: #000; min-height: 120px; }
+  .on { color: #4ade80; } .off { color: #f87171; }
+  .meta { font-size: 13px; color: #aaa; }
+</style>
+</head>
+<body>
+<h1>Did I Forget It? — Live</h1>
+<div class="grid" id="grid">Waiting for cameras…</div>
+<script>
+async function refresh() {
+  const cams = await (await fetch('/api/cameras')).json();
+  if (!cams.length) return;
+  const grid = document.getElementById('grid');
+  grid.innerHTML = cams.map(c => {
+    const f = c.latest_frame;
+    const ago = c.last_seen ? Math.round(Date.now() / 1000 - c.last_seen) + 's ago' : 'never';
+    return `<div class="cam">
+      <b>${c.name}</b> <span class="${c.online ? 'on' : 'off'}">● ${c.online ? 'online' : 'offline'}</span>
+      <div class="meta">last seen ${ago}${f ? ` · frame #${f.id} (${f.kind})` : ''}${c.rssi ? ` · RSSI ${c.rssi}` : ''}</div>
+      ${f ? `<img src="/api/frame/${f.id}.jpg">` : ''}
+    </div>`;
+  }).join('');
+}
+refresh(); setInterval(refresh, 1500);
+</script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+# Secrets
+.env
+firmware/cam_node/config.h
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Runtime data (frames, sqlite db, yolo weights)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.pt
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
