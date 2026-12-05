@@ -1,0 +1,101 @@
+<!-- Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team. -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Did I Forget It? — Home Monitor</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #1a1a2e; color: #e0e0e0; padding: 20px; }
+        h1 { color: #e94560; margin-bottom: 5px; }
+        .subtitle { color: #888; margin-bottom: 20px; font-size: 14px; }
+        nav { margin-bottom: 20px; }
+        nav a { color: #e94560; text-decoration: none; margin-right: 15px; font-weight: 500; }
+        nav a:hover { text-decoration: underline; }
+        .cameras { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 15px; margin-bottom: 30px; }
+        .cam-card { background: #16213e; border-radius: 8px; overflow: hidden; border: 1px solid #0f3460; }
+        .cam-header { padding: 10px 15px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #0f3460; }
+        .cam-name { font-weight: 600; }
+        .cam-status { font-size: 12px; padding: 2px 8px; border-radius: 10px; }
+        .cam-status.online { background: #2d6a4f; color: #95d5b2; }
+        .cam-status.offline { background: #6a2d2d; color: #d59595; }
+        .cam-frame { width: 100%; aspect-ratio: 4/3; background: #0a0a1a; display: flex; align-items: center; justify-content: center; }
+        .cam-frame img { width: 100%; height: 100%; object-fit: contain; }
+        .cam-frame .no-frame { color: #555; font-size: 14px; }
+        .cam-info { padding: 8px 15px; font-size: 12px; color: #888; }
+        .events-section { margin-top: 20px; }
+        .events-section h2 { color: #e94560; margin-bottom: 10px; font-size: 18px; }
+        .event-row { background: #16213e; padding: 8px 15px; border-radius: 4px; margin-bottom: 5px; font-size: 13px; display: flex; gap: 15px; }
+        .event-type { color: #e94560; font-weight: 600; min-width: 120px; }
+        .event-time { color: #666; min-width: 80px; }
+        .empty { color: #555; font-style: italic; }
+        .refresh-note { color: #555; font-size: 12px; margin-top: 10px; }
+    </style>
+</head>
+<body>
+    <h1>Did I Forget It?</h1>
+    <p class="subtitle">3-Camera Home Monitor</p>
+
+    <nav>
+        <a href="/">Live</a>
+        <a href="/zones">Zones</a>
+        <a href="/events">Events</a>
+        <a href="/metrics">Metrics</a>
+    </nav>
+
+    <div class="cameras">
+        {% for cam in cameras %}
+        <div class="cam-card">
+            <div class="cam-header">
+                <span class="cam-name">{{ cam.name }}</span>
+                {% if cam.last_seen %}
+                <span class="cam-status online">online</span>
+                {% else %}
+                <span class="cam-status offline">offline</span>
+                {% endif %}
+            </div>
+            <div class="cam-frame">
+                {% if cam.latest_frame %}
+                <img src="/frames/{{ cam.latest_frame.filename }}" alt="{{ cam.name }}">
+                {% else %}
+                <span class="no-frame">No frames yet</span>
+                {% endif %}
+            </div>
+            <div class="cam-info">
+                {% if cam.last_seen %}
+                RSSI: {{ cam.rssi or '?' }} dBm
+                {% else %}
+                Waiting for first frame...
+                {% endif %}
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+
+    {% if events %}
+    <div class="events-section">
+        <h2>Recent Events</h2>
+        {% for event in events %}
+        <div class="event-row">
+            <span class="event-type">{{ event.type }}</span>
+            <span class="event-time">{{ event.ts | int }}</span>
+            <span>{% if event.item %}{{ event.item }}{% endif %} {% if event.zone_id %}zone {{ event.zone_id }}{% endif %}</span>
+        </div>
+        {% endfor %}
+    </div>
+    {% else %}
+    <div class="events-section">
+        <h2>Recent Events</h2>
+        <p class="empty">No events yet. Send some frames to get started.</p>
+    </div>
+    {% endif %}
+
+    <p class="refresh-note">Auto-refresh every 5s</p>
+
+    <script>
+        // Auto-refresh the page every 5 seconds
+        setTimeout(() => location.reload(), 5000);
+    </script>
+</body>
+</html>

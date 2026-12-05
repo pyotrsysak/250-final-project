@@ -1,0 +1,76 @@
+-- Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
+
+CREATE TABLE IF NOT EXISTS cameras (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    last_seen REAL,
+    rssi INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS zones (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cam_id INTEGER NOT NULL,
+    preset INTEGER DEFAULT 0,
+    name TEXT NOT NULL,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    w REAL NOT NULL,
+    h REAL NOT NULL,
+    take_with_items TEXT DEFAULT '[]',
+    FOREIGN KEY (cam_id) REFERENCES cameras(id)
+);
+
+CREATE TABLE IF NOT EXISTS frames (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cam_id INTEGER NOT NULL,
+    preset INTEGER DEFAULT 0,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    person_present INTEGER DEFAULT 0,
+    yolo_json TEXT DEFAULT '{}',
+    FOREIGN KEY (cam_id) REFERENCES cameras(id)
+);
+
+CREATE TABLE IF NOT EXISTS baselines (
+    zone_id INTEGER NOT NULL,
+    frame_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (zone_id),
+    FOREIGN KEY (zone_id) REFERENCES zones(id),
+    FOREIGN KEY (frame_id) REFERENCES frames(id)
+);
+
+CREATE TABLE IF NOT EXISTS zone_states (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    zone_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    items TEXT DEFAULT '[]',
+    frame_id INTEGER,
+    FOREIGN KEY (zone_id) REFERENCES zones(id),
+    FOREIGN KEY (frame_id) REFERENCES frames(id)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    type TEXT NOT NULL,
+    zone_id INTEGER,
+    item TEXT,
+    frame_id INTEGER,
+    details TEXT DEFAULT '{}',
+    notified INTEGER DEFAULT 0,
+    FOREIGN KEY (zone_id) REFERENCES zones(id),
+    FOREIGN KEY (frame_id) REFERENCES frames(id)
+);
+
+CREATE TABLE IF NOT EXISTS metrics (
+    ts REAL NOT NULL,
+    name TEXT NOT NULL,
+    value REAL NOT NULL
+);
+
+-- Seed the 3 cameras
+INSERT OR IGNORE INTO cameras (id, name) VALUES (1, 'cam1');
+INSERT OR IGNORE INTO cameras (id, name) VALUES (2, 'cam2');
+INSERT OR IGNORE INTO cameras (id, name) VALUES (3, 'cam3');
