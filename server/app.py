@@ -53,7 +53,9 @@ def _init():
     from server.battery import start_battery_publisher
     start_battery_publisher(publish)
 
-    # Start Telegram bot (non-blocking, tolerates missing token)
+    # Push-alert sender (notify.py) + Telegram bot (non-blocking, tolerate missing token)
+    from server import notify
+    notify.start()
     from server.bot import start_bot
     start_bot()
 

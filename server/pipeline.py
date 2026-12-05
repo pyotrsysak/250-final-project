@@ -31,7 +31,7 @@ _worker = None
 
 # Lets other threads (Telegram /snap) wait for "the next processed frame from cam N".
 _frame_cond = threading.Condition()
-_latest_processed = {}         # cam_id -> {"frame_id", "path", "kind", "ts", "yolo"}
+_latest_processed = {}         # (cam_id, preset) -> {"frame_id", "path", "kind", "ts", "preset", "yolo"}
 
 
 def submit(frame):
@@ -47,14 +47,15 @@ def start():
     _worker.start()
 
 
-def wait_for_frame(cam_id, after_ts, timeout=10.0):
-    """Block until cam_id has a processed frame newer than after_ts. Returns it or None."""
+def wait_for_frame(cam_id, after_ts, preset=None, timeout=10.0):
+    """Block until cam_id (optionally a specific patrol preset) has a processed frame newer
+    than after_ts. Returns {"frame_id", "path", "kind", "ts", "preset", "yolo"} or None."""
     deadline = time.time() + timeout
     with _frame_cond:
         while True:
-            f = _latest_processed.get(int(cam_id))
-            if f and f["ts"] > after_ts:
-                return f
+            for (cid, p), f in _latest_processed.items():
+                if cid == int(cam_id) and (preset is None or p == int(preset)) and f["ts"] > after_ts:
+                    return f
             remaining = deadline - time.time()
             if remaining <= 0:
                 return None
@@ -115,8 +116,8 @@ def _process(frame):
     # TODO (M6): rules.on_frame(frame, yolo) — intrusion while away, etc.
 
     with _frame_cond:
-        _latest_processed[cam_id] = {
+        _latest_processed[(cam_id, frame["preset"])] = {
             "frame_id": frame_id, "path": frame["path"], "kind": kind,
-            "ts": frame["ts"], "yolo": yolo,
+            "ts": frame["ts"], "preset": frame["preset"], "yolo": yolo,
         }
         _frame_cond.notify_all()

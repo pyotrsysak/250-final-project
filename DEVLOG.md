@@ -26,3 +26,21 @@
 - Port 5000 is owned by macOS AirPlay Receiver (ControlCenter) → **server now runs on port 8000.** Firmware `config.h` must use 8000.
 - `brew services start mosquitto` failed: Homebrew ships no config file. Added `server/mosquitto.conf` (listener on 0.0.0.0:1883, anonymous — Mosquitto 2.x only listens on localhost by default, so ESP32s couldn't connect). `run_server.sh` starts it.
 - `tools/fake_cam.py` from M0 had a `SyntaxError` (`global` after use) — fixed.
+
+## M3 — Telegram vertical slice (Dec 5, 2026, ~3 PM)
+
+**What:** Bot with `/snap [cam|zone]`, `/status`, `/where`, `/history`, `/away`, `/home`, `/battery`, `/recalibrate`, `/testalert`, `/help`. Push alerts go through a new `server/notify.py`. `fake_cam.py` now subscribes to `home/cam/{id}/cmd` and answers `{"snap":true}` like the real firmware will.
+
+**How `/snap` works:** bot publishes `{"snap":true}` (plus `{"goto":N}` first for a cam-1 patrol zone) → camera POSTs a `snap` frame → YOLO worker processes it → `pipeline.wait_for_frame()` wakes the bot → reply with the photo, YOLO boxes + zones drawn on it (or cropped to the zone for `/snap desk`). If the camera doesn't answer in 8 s, the bot replies with the latest stored frame and says how old it is.
+
+**Decisions:**
+- **Long polling** (bot makes outbound requests to Telegram) → works on the phone hotspot / any network, no port forwarding or public IP.
+- **Push alerts are separate from the bot.** `notify.send_alert()` uses Telegram's plain HTTPS Bot API from its own sender thread, so the rules engine / YOLO worker can fire alerts from any thread without touching the bot's asyncio loop, and a slow upload never blocks processing. It records `alert_latency_ms` and marks `events.notified`.
+- **Allowlist:** only IDs in `TELEGRAM_ALLOWED_IDS` get answers; anyone else is ignored but their ID is logged — which is also how we find our own IDs.
+- Bot handlers wrapped so one exception replies "⚠️ Something broke" instead of killing the bot.
+
+**Measured:** `/snap` end-to-end with fake_cam on localhost ≈ 0.08 s (MQTT → POST → YOLO → photo ready). Real cameras will add Wi-Fi + capture time.
+
+**What broke / fixes:**
+- python-telegram-bot's `run_polling()` in a background thread needs its own event loop and `stop_signals=None` (signal handlers only work in the main thread).
+- First `/snap` test timed out because Mosquitto wasn't running — the 8 s fallback kicked in as designed.

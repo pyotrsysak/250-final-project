@@ -7,6 +7,7 @@ Usage:
     python tools/fake_cam.py --cam-id 2         # webcam as cam 2
     python tools/fake_cam.py --folder test_imgs  # post images from a folder
     python tools/fake_cam.py --single            # capture and send one frame, then exit
+    python tools/fake_cam.py --interval 3600     # idle; only sends when /snap asks (MQTT)
 
 Posts JPEGs to the server using the same HTTP protocol as the real cameras.
 Optionally publishes MQTT status messages.
@@ -154,11 +155,32 @@ def main():
 
     SERVER_URL = args.server
 
-    # Set up MQTT
+    # Set up MQTT — publish status, and obey commands on home/cam/{id}/cmd like the real firmware
+    import threading
+    snap_requested = threading.Event()
+    cmd_topic = f"home/cam/{args.cam_id}/cmd"
+
+    def on_connect(client, userdata, flags, reason_code, properties=None):
+        client.subscribe(cmd_topic)
+        print(f"[fake_cam] Listening for commands on {cmd_topic}")
+
+    def on_message(client, userdata, msg):
+        try:
+            cmd = json.loads(msg.payload.decode())
+        except ValueError:
+            print(f"[fake_cam] Ignoring non-JSON command: {msg.payload!r}")
+            return
+        print(f"[fake_cam] Command: {cmd}")
+        if cmd.get("snap"):
+            snap_requested.set()
+        # goto / patrol / recalibrate / threshold: nothing to do on a fake camera
+
     mqtt_client = None
     if HAS_MQTT and not args.no_mqtt:
         try:
             mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+            mqtt_client.on_connect = on_connect
+            mqtt_client.on_message = on_message
             mqtt_client.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
             mqtt_client.loop_start()
             print(f"[fake_cam] MQTT connected to {MQTT_BROKER}:{MQTT_PORT}")
@@ -198,7 +220,9 @@ def main():
                 jpeg = capture_webcam_frame()
 
             seq += 1
-            ok = post_frame(jpeg, args.cam_id, args.kind, seq, captured, sent + 1)
+            kind = "snap" if snap_requested.is_set() else args.kind
+            snap_requested.clear()
+            ok = post_frame(jpeg, args.cam_id, kind, seq, captured, sent + 1)
             if ok:
                 sent += 1
 
@@ -209,7 +233,8 @@ def main():
             if args.single:
                 break
 
-            time.sleep(args.interval)
+            # Sleep until the next frame is due, but wake immediately on a snap command
+            snap_requested.wait(args.interval)
 
     except KeyboardInterrupt:
         print(f"\n[fake_cam] Stopped. Sent {sent}/{captured} frames.")
