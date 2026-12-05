@@ -30,3 +30,12 @@ non-JPEG body correctly rejected with 400.
   Fix: hold BOOT, tap RST, release BOOT → board enumerates on its native USB port (COM7), upload OK.
   After upload, tap RST once to leave download mode.
 - **Pin map confirmed**: `Camera OK. Sensor PID=0x3660`, PSRAM = 8 MB detected. ESP32S3_EYE map works on the FORIOT board.
+
+## 2026-12-05 (Sat) ~15:30 — ✅ M1: real camera end-to-end
+
+- Cam 2 → home Wi-Fi (2.4 GHz) → Flask server on the Windows dev laptop (192.168.1.201:8000).
+- **mDNS worked against Windows** (`Pyotr-Laptop.local` resolved), so the IP fallback wasn't needed.
+- VGA JPEG q12 ≈ 9.7 KB/frame; POST latency 265–740 ms (RSSI −43 dBm). Frames saved + logged in SQLite, image looks correct
+  (vflip fix for OV3660 is right).
+- Windows treats home Wi-Fi as a *Public* network → inbound port 8000 needed a firewall allow.
+- Tooling note: `arduino-cli monitor` printed nothing when piped; reading COM7 with pyserial (DTR/RTS low) works.
