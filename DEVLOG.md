@@ -44,3 +44,5 @@
 **What broke / fixes:**
 - python-telegram-bot's `run_polling()` in a background thread needs its own event loop and `stop_signals=None` (signal handlers only work in the main thread).
 - First `/snap` test timed out because Mosquitto wasn't running — the 8 s fallback kicked in as designed.
+- **Security fix:** `httpx` (inside python-telegram-bot) logs every request URL at INFO, and Telegram URLs contain the bot token → the token was printed in the server log. Set the `httpx` logger to WARNING in `app.py`.
+- **Live test from phone on cellular (3:45 PM):** `/snap 2` → MQTT snap → fake cam POSTed a `snap` frame within the same second → photo back on phone; whole command incl. Telegram upload ≈ 2.5 s. `/testalert` push delivered in ≈ 1.6 s. Allowlist confirmed: messages from an unlisted ID were ignored and logged.

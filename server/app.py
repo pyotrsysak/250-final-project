@@ -23,6 +23,9 @@ logging.basicConfig(
     datefmt='%H:%M:%S',
 )
 log = logging.getLogger(__name__)
+# httpx (used by python-telegram-bot) logs every request URL at INFO, and Telegram URLs contain
+# the bot token. Keep it at WARNING so the token never lands in logs (also stops getUpdates spam).
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # --- Config ---
 HOST = os.getenv('SERVER_HOST', '0.0.0.0')
