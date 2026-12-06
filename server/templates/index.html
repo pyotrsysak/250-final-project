@@ -5,38 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Did I Forget It? — Home Monitor</title>
-    <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #1a1a2e; color: #e0e0e0; padding: 20px; }
-        h1 { color: #e94560; margin-bottom: 5px; }
-        .subtitle { color: #888; margin-bottom: 20px; font-size: 14px; display: flex; gap: 16px; align-items: center; }
-        .pill { font-size: 12px; padding: 2px 10px; border-radius: 10px; background: #0f3460; color: #9ab; }
-        .pill.away { background: #6a2d2d; color: #f3b0b0; }
-        .pill.home { background: #2d6a4f; color: #95d5b2; }
-        nav { margin-bottom: 20px; }
-        nav a { color: #e94560; text-decoration: none; margin-right: 15px; font-weight: 500; }
-        nav a.active { text-decoration: underline; }
-        .cameras { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 15px; margin-bottom: 30px; }
-        .cam-card { background: #16213e; border-radius: 8px; overflow: hidden; border: 1px solid #0f3460; }
-        .cam-header { padding: 10px 15px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #0f3460; }
-        .cam-name { font-weight: 600; }
-        .cam-status { font-size: 12px; padding: 2px 8px; border-radius: 10px; }
-        .cam-status.online { background: #2d6a4f; color: #95d5b2; }
-        .cam-status.offline { background: #6a2d2d; color: #d59595; }
-        .cam-frame { position: relative; background: #0a0a1a; min-height: 120px; }
-        .cam-frame img { width: 100%; height: auto; display: block; }
-        .cam-frame svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-        .cam-frame .no-frame { color: #555; font-size: 14px; padding: 60px 0; text-align: center; }
-        .cam-info { padding: 8px 15px; font-size: 12px; color: #888; line-height: 1.6; }
-        .cam-info b { color: #ccc; font-weight: 500; }
-        .person-flag { color: #ff6b6b; font-weight: 600; }
-        .events-section h2 { color: #e94560; margin-bottom: 10px; font-size: 18px; }
-        .event-row { background: #16213e; padding: 8px 15px; border-radius: 4px; margin-bottom: 5px; font-size: 13px; display: flex; gap: 15px; }
-        .event-type { color: #e94560; font-weight: 600; min-width: 120px; }
-        .event-time { color: #666; min-width: 150px; }
-        .empty { color: #555; font-style: italic; }
-        .footer { color: #555; font-size: 12px; margin-top: 10px; }
-    </style>
+    <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
     <h1>Did I Forget It?</h1>
@@ -77,7 +46,7 @@
         for (const z of cam.zones.filter(z => z.preset === f.preset)) {
             parts.push(`<rect x="${z.x * W}" y="${z.y * H}" width="${z.w * W}" height="${z.h * H}"
                 fill="none" stroke="#ffd43b" stroke-width="${W / 320}" stroke-dasharray="${W / 80}"/>
-                <text x="${z.x * W + 4}" y="${z.y * H + W / 32}" fill="#ffd43b" font-size="${W / 36}">${esc(z.name)}</text>`);
+                <text x="${z.x * W + 4}" y="${z.y * H + W / 32}" fill="#ffd43b" font-size="${W / 36}">${esc(z.name)}${z.items.length ? ': ' + esc(z.items.join(', ')) : ''}</text>`);
         }
         for (const d of f.detections) {
             const [x1, y1, x2, y2] = d.bbox, c = d.class === 'person' ? '#ff6b6b' : '#4dabf7';
@@ -118,7 +87,7 @@
             const mode = document.getElementById('mode');
             mode.textContent = data.away ? 'AWAY MODE' : 'home';
             mode.className = 'pill ' + (data.away ? 'away' : 'home');
-            document.getElementById('queue').textContent = `YOLO queue: ${data.queue_depth}`;
+            document.getElementById('queue').textContent = `YOLO queue: ${data.queue_depth} · zones queue: ${data.zones_queue}`;
 
             const box = document.getElementById('cameras');
             const changed = data.cameras.some(c => (c.frame?.id ?? null) !== (lastFrameId[c.id] ?? null))
@@ -145,7 +114,7 @@
                 <div class="event-row">
                     <span class="event-type">${esc(e.type)}</span>
                     <span class="event-time">${new Date(e.ts * 1000).toLocaleTimeString()}</span>
-                    <span>${e.item ? esc(e.item) : ''} ${e.zone_id ? 'zone ' + e.zone_id : ''}</span>
+                    <span>${e.item ? esc(e.item) : ''} ${e.zone_name ? '@ ' + esc(e.zone_name) : ''}</span>
                 </div>`).join('') : '<p class="empty">No events yet.</p>';
         } catch (e) { console.error(e); }
     }

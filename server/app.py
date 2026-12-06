@@ -44,8 +44,9 @@ def _init():
     init_db()
 
     # Start the YOLO worker (loads + warms up the model in its own thread)
-    from server import pipeline
+    from server import pipeline, zones
     pipeline.start()
+    zones.start()   # zone diff + LLM worker (fed by the pipeline)
 
     # Start MQTT (non-blocking, tolerates missing broker)
     from server.mqtt_bridge import start_mqtt
@@ -137,7 +138,8 @@ def dashboard():
 
 @app.route('/zones')
 def zones_page():
-    return render_template('index.html', cameras=[], events=[], page='zones')
+    """Zones editor: draw zones on the latest frame, pick take-with items, recalibrate."""
+    return render_template('zones.html', page='zones')
 
 
 @app.route('/events')
@@ -161,36 +163,141 @@ def serve_frame(filename):
 
 
 # ============================================================
-# API: zone management (for dashboard editor)
+# API: zone management (dashboard zones editor)
 # ============================================================
+def _zone_payload(data, partial=False):
+    """Validate/clean zone JSON from the editor. Coords are normalized 0-1."""
+    out = {}
+    if 'name' in data or not partial:
+        name = str(data.get('name', '')).strip()
+        if not name:
+            raise ValueError("zone needs a name")
+        out['name'] = name[:40]
+    if any(k in data for k in ('x', 'y', 'w', 'h')) or not partial:
+        x, y, w, h = (float(data[k]) for k in ('x', 'y', 'w', 'h'))
+        x, y = min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)
+        w, h = min(max(w, 0.0), 1.0 - x), min(max(h, 0.0), 1.0 - y)
+        if w < 0.02 or h < 0.02:
+            raise ValueError("zone too small")
+        out.update(x=x, y=y, w=w, h=h)
+    if 'take_with_items' in data or not partial:
+        from server.llm import ITEM_VOCABULARY
+        items = [i for i in data.get('take_with_items', []) if i in ITEM_VOCABULARY]
+        out['take_with_items'] = json.dumps(items)
+    return out
+
+
+@app.route('/api/vocab', methods=['GET'])
+def get_vocab():
+    from server.llm import ITEM_VOCABULARY
+    return jsonify(ITEM_VOCABULARY)
+
+
 @app.route('/api/zones', methods=['GET'])
 def get_zones():
+    """Zones (optionally for one camera) with their latest state and baseline info."""
     cam_id = request.args.get('cam_id', type=int)
     from server.db import get_db
     db = get_db()
-    if cam_id:
-        rows = db.execute("SELECT * FROM zones WHERE cam_id=?", (cam_id,)).fetchall()
-    else:
-        rows = db.execute("SELECT * FROM zones").fetchall()
+    rows = db.execute("SELECT * FROM zones" + (" WHERE cam_id=?" if cam_id else "") + " ORDER BY id",
+                      (cam_id,) if cam_id else ()).fetchall()
+    out = []
+    for r in rows:
+        z = dict(r)
+        z['take_with_items'] = json.loads(z['take_with_items'] or '[]')
+        st = db.execute("SELECT items, ts FROM zone_states WHERE zone_id=? ORDER BY ts DESC LIMIT 1",
+                        (z['id'],)).fetchone()
+        z['items'] = json.loads(st['items']) if st else None
+        z['state_ts'] = st['ts'] if st else None
+        b = db.execute("SELECT frame_id, ts FROM baselines WHERE zone_id=?", (z['id'],)).fetchone()
+        z['baseline_frame_id'] = b['frame_id'] if b else None
+        out.append(z)
     db.close()
-    return jsonify([dict(r) for r in rows])
+    return jsonify(out)
 
 
 @app.route('/api/zones', methods=['POST'])
 def create_zone():
-    data = request.get_json()
+    data = request.get_json(force=True)
+    try:
+        cam_id = int(data['cam_id'])
+        z = _zone_payload(data)
+    except (KeyError, ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
     from server.db import get_db
     db = get_db()
-    db.execute(
+    cur = db.execute(
         "INSERT INTO zones (cam_id, preset, name, x, y, w, h, take_with_items) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (data['cam_id'], data.get('preset', 0), data['name'],
-         data['x'], data['y'], data['w'], data['h'],
-         json.dumps(data.get('take_with_items', [])))
-    )
+        (cam_id, int(data.get('preset', 0)), z['name'], z['x'], z['y'], z['w'], z['h'], z['take_with_items']))
     db.commit()
-    zone_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    zone_id = cur.lastrowid
     db.close()
+    log.info(f"[zones] Created zone {zone_id} '{z['name']}' on cam {cam_id}: {z}")
     return jsonify({"ok": True, "zone_id": zone_id}), 201
+
+
+@app.route('/api/zones/<int:zone_id>', methods=['PUT'])
+def update_zone(zone_id):
+    data = request.get_json(force=True)
+    try:
+        z = _zone_payload(data, partial=True)
+    except (KeyError, ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
+    if not z:
+        return jsonify({"error": "nothing to update"}), 400
+    from server.db import get_db
+    from server import zones
+    db = get_db()
+    db.execute(f"UPDATE zones SET {', '.join(k + '=?' for k in z)} WHERE id=?", (*z.values(), zone_id))
+    db.commit()
+    db.close()
+    if 'x' in z:
+        zones.recalibrate(zone_id)   # moved/resized → old baseline crop no longer matches
+    return jsonify({"ok": True})
+
+
+@app.route('/api/zones/<int:zone_id>', methods=['DELETE'])
+def delete_zone(zone_id):
+    from server.db import get_db
+    db = get_db()
+    db.execute("DELETE FROM baselines WHERE zone_id=?", (zone_id,))
+    db.execute("DELETE FROM zone_states WHERE zone_id=?", (zone_id,))
+    db.execute("UPDATE events SET zone_id=NULL WHERE zone_id=?", (zone_id,))   # keep history
+    db.execute("DELETE FROM zones WHERE id=?", (zone_id,))
+    db.commit()
+    db.close()
+    log.info(f"[zones] Deleted zone {zone_id}")
+    return jsonify({"ok": True})
+
+
+@app.route('/api/recalibrate', methods=['POST'])
+def api_recalibrate():
+    """Reset baselines (one zone, or all + tell cameras to re-take their reference frame)."""
+    data = request.get_json(silent=True) or {}
+    from server import zones, mqtt_bridge
+    zone_id = data.get('zone_id')
+    n = zones.recalibrate(int(zone_id) if zone_id else None)
+    if not zone_id:
+        for cam_id in (1, 2, 3):
+            mqtt_bridge.send_cam_command(cam_id, {"recalibrate": True})
+    return jsonify({"ok": True, "cleared": n})
+
+
+@app.route('/api/latest_frame', methods=['GET'])
+def latest_frame():
+    """Latest frame for a camera/preset (zones editor background)."""
+    cam_id = request.args.get('cam_id', type=int)
+    preset = request.args.get('preset', 0, type=int)
+    from server.db import get_db
+    db = get_db()
+    row = db.execute("SELECT * FROM frames WHERE cam_id=? AND preset=? ORDER BY ts DESC LIMIT 1",
+                     (cam_id, preset)).fetchone()
+    db.close()
+    if not row:
+        return jsonify(None)
+    yolo = json.loads(row['yolo_json'] or '{}')
+    return jsonify({"id": row['id'], "url": f"/frames/{os.path.basename(row['path'])}", "ts": row['ts'],
+                    "kind": row['kind'], "img_w": yolo.get('img_w'), "img_h": yolo.get('img_h')})
 
 
 # ============================================================
@@ -200,19 +307,27 @@ def create_zone():
 def get_events():
     limit = request.args.get('limit', 50, type=int)
     event_type = request.args.get('type')
+    item = request.args.get('item')
     from server.db import get_db
     db = get_db()
+    where, args = [], []
     if event_type:
-        rows = db.execute(
-            "SELECT * FROM events WHERE type=? ORDER BY ts DESC LIMIT ?",
-            (event_type, limit)
-        ).fetchall()
-    else:
-        rows = db.execute(
-            "SELECT * FROM events ORDER BY ts DESC LIMIT ?", (limit,)
-        ).fetchall()
+        where.append("e.type=?"); args.append(event_type)
+    if item:
+        where.append("e.item LIKE ?"); args.append(f"%{item}%")
+    rows = db.execute(
+        "SELECT e.*, z.name AS zone_name, f.path AS frame_path FROM events e "
+        "LEFT JOIN zones z ON z.id=e.zone_id LEFT JOIN frames f ON f.id=e.frame_id "
+        + (("WHERE " + " AND ".join(where)) if where else "") + " ORDER BY e.ts DESC LIMIT ?",
+        (*args, limit)).fetchall()
     db.close()
-    return jsonify([dict(r) for r in rows])
+    out = []
+    for r in rows:
+        e = dict(r)
+        e['details'] = json.loads(e['details'] or '{}')
+        e['frame_url'] = f"/frames/{os.path.basename(e.pop('frame_path'))}" if e.get('frame_path') else None
+        out.append(e)
+    return jsonify(out)
 
 
 # ============================================================
@@ -247,9 +362,14 @@ def api_live():
                 "img_w": yolo.get('img_w'), "img_h": yolo.get('img_h'),
                 "inference_ms": yolo.get('inference_ms'),
             }
-        zones = [dict(z) for z in db.execute(
-            "SELECT id, name, preset, x, y, w, h, take_with_items FROM zones WHERE cam_id=?",
-            (cam['id'],)).fetchall()]
+        zones = []
+        for z in db.execute("SELECT id, name, preset, x, y, w, h, take_with_items FROM zones WHERE cam_id=?",
+                            (cam['id'],)).fetchall():
+            z = dict(z)
+            st = db.execute("SELECT items FROM zone_states WHERE zone_id=? ORDER BY ts DESC LIMIT 1",
+                            (z['id'],)).fetchone()
+            z['items'] = json.loads(st['items']) if st else []
+            zones.append(z)
         frames_1m = db.execute(
             "SELECT COUNT(*) FROM frames WHERE cam_id=? AND ts > ?", (cam['id'], now - 60)).fetchone()[0]
         out.append({
@@ -260,8 +380,9 @@ def api_live():
             "zones": zones,
         })
     db.close()
-    return jsonify({"server_ts": now, "away": rules.is_away(),
-                    "queue_depth": pipeline.queue_depth(), "cameras": out})
+    from server import zones as zones_mod
+    return jsonify({"server_ts": now, "away": rules.is_away(), "queue_depth": pipeline.queue_depth(),
+                    "zones_queue": zones_mod.queue_depth(), "cameras": out})
 
 
 # ============================================================

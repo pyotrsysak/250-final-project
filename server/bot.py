@@ -264,11 +264,8 @@ async def cmd_battery(update, context):
 
 @guarded
 async def cmd_recalibrate(update, context):
-    from server import mqtt_bridge
-    db = _db()
-    n = db.execute("DELETE FROM baselines").rowcount
-    db.commit()
-    db.close()
+    from server import mqtt_bridge, zones
+    n = zones.recalibrate()
     for cam_id in CAM_NAMES:
         mqtt_bridge.send_cam_command(cam_id, {"recalibrate": True})
     await update.message.reply_text(f"♻️ Cleared {n} zone baselines and told cameras to recalibrate. "

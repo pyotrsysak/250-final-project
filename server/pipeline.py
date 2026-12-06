@@ -112,7 +112,9 @@ def _process(frame):
     if yolo.get("person_present"):
         rules.person_seen()
 
-    # TODO (M5): zones.process_frame(frame, yolo) — occlusion check, clean-baseline diff, LLM
+    # Zones (occlusion check, clean-baseline diff, LLM) run on their own worker thread
+    from server import zones
+    zones.submit(frame, yolo)
     # TODO (M6): rules.on_frame(frame, yolo) — intrusion while away, etc.
 
     with _frame_cond:

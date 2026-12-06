@@ -111,11 +111,23 @@ def _set_cooldown(event_type, zone_id, item):
 
 
 def log_event(event_type, zone_id=None, item=None, frame_id=None, details=None):
-    """Insert an event into the database."""
+    """Insert an event into SQLite ("log everything") and publish it on MQTT home/events.
+    Returns the new event id (used to mark it notified once an alert is delivered)."""
+    ts = time.time()
     db = get_db()
-    db.execute(
+    cur = db.execute(
         "INSERT INTO events (ts, type, zone_id, item, frame_id, details, notified) VALUES (?, ?, ?, ?, ?, ?, 0)",
-        (time.time(), event_type, zone_id, item, frame_id, json.dumps(details or {}))
+        (ts, event_type, zone_id, item, frame_id, json.dumps(details or {}))
     )
+    event_id = cur.lastrowid
     db.commit()
     db.close()
+    log.info(f"[event] #{event_id} {event_type}" + (f" item={item}" if item else "")
+             + (f" zone={zone_id}" if zone_id else "") + (f" {details}" if details else ""))
+    try:
+        from server.mqtt_bridge import publish_event
+        publish_event({"id": event_id, "ts": ts, "type": event_type, "zone_id": zone_id,
+                       "item": item, "frame_id": frame_id, "details": details or {}})
+    except Exception as e:
+        log.warning(f"[event] MQTT publish failed: {e}")
+    return event_id

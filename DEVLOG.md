@@ -97,3 +97,25 @@ non-JPEG body correctly rejected with 400.
   + server side's MQTT `snap` handling, 10 s status heartbeat and `--test-pattern`. Accepts both `--cam` and `--cam-id`.
 - Protocol check: firmware already posts to port **8000** with exactly the §5 headers → compatible with no changes.
 - Combined `.gitignore` (adds `firmware/cam_node/config.h`, WAL files), `requirements.txt`, `.env.example` (+ rules timings).
+
+## [server] M5 — Zones, clean baselines, LLM item diff (Dec 5, 2026, ~4 PM)
+
+**What:** Zones editor (`/zones`: drag a rectangle on a camera's latest frame, name it, tick take-with items; edit/delete/recalibrate), and the item-tracking pipeline in `server/zones.py`. Vision LLM (`server/llm.py`) tells us which personal items were added/removed. Events (`item_added`/`item_removed`) are stored in SQLite and published on MQTT `home/events`. Live view labels each zone with what's in it.
+
+**How a settled frame flows:** YOLO worker → zones worker. Per zone:
+1. Person box overlaps zone → **occluded**, skip; baseline frozen.
+2. No baseline yet → this clean frame becomes the baseline; LLM takes a first inventory.
+3. Pixel diff of zone crop vs **clean baseline** (64×64 gray, blur, *mean-brightness subtracted*, |Δ| > 25 on > 3% of pixels).
+   - Unchanged → baseline refreshed (follows slow lighting drift). No LLM call.
+   - Changed → LLM gets BEFORE + AFTER crops → events, new zone state, new baseline. If the LLM call fails nothing is updated, so the next settled frame retries against the same clean baseline.
+
+**Decisions:**
+- **Zones run on their own worker thread**, separate from YOLO: LLM calls take 2.5–6 s and must not delay person detection on the frames behind them. One worker → zone updates stay in frame order.
+- **LLM only on change** (pixel diff gate): measured ~1¢ per comparison (≈1.0–1.4k input tokens, 26–160 output). An unchanged settled frame costs nothing.
+- **Model:** `claude-opus-5-5` at low effort (simple visual comparison → fast/cheap), configurable via `LLM_MODEL` / `LLM_EFFORT` in `.env`. **Structured outputs** with an `enum` of our item vocabulary → the API guarantees valid JSON and no invented item names. Server-side refusal fallback enabled (Anthropic's default recommendation for this model).
+- **Brightness normalization** in the diff so lamps / auto-exposure don't trigger LLM calls.
+- `DB_PATH` configurable in `.env` (lets us run a throwaway test server with a scratch DB).
+
+**Tests:**
+- Scripted scenario through the real `/api/frame` + YOLO + zones worker (LLM mocked to count calls): first frame → inventory; same scene → no call; **25% brighter → diff 0.000, no call**; `during` frame ignored; **person over zone → occluded, baseline frozen**; item placed → 1 call → `item_added keys`; unchanged → no call; item removed → 1 call → `item_removed keys`.
+- Real Claude, real browser: drew a "desk" zone in the editor, posted a desk frame then one with a phone in it → diff 0.070 → `item_added phone @ desk` in 2.5 s; YOLO independently boxed "cell phone 0.62".

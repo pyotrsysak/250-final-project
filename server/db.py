@@ -3,8 +3,13 @@
 import sqlite3
 import os
 import time
+from dotenv import load_dotenv
 
-DB_PATH = os.path.join(os.path.dirname(__file__), '..', 'home_monitor.db')
+load_dotenv()
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+# Relative paths are from the project root; override with DB_PATH in .env (e.g. a scratch DB for testing)
+DB_PATH = os.path.join(ROOT, os.getenv('DB_PATH', 'home_monitor.db'))
 SCHEMA_PATH = os.path.join(os.path.dirname(__file__), 'schema.sql')
 
 
