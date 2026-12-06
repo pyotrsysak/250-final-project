@@ -7,8 +7,9 @@ we ask a vision LLM. Cost control: it is only called when a zone *visibly change
 clean baseline on a settled frame (see zones.py), never per frame.
 
 Two calls:
-  compare_zone_crops(before, after, known_items) → {"added": [...], "removed": [...], "present": [...]}
-  list_zone_items(crop)                          → {"present": [...]}   (first inventory of a new zone)
+  compare_zone_crops(before, after, known_items) → {"blocked": bool, "added": [...], "removed": [...], "present": [...]}
+  list_zone_items(crop)                          → {"blocked": bool, "present": [...]}   (first inventory)
+"blocked" = a hand/arm/body covers the zone → caller ignores the frame and keeps its clean baseline.
 
 Both return None on any failure; callers then keep the old baseline/state and retry on the next
 settled frame instead of logging bogus events.
@@ -43,18 +44,28 @@ ITEM_VOCABULARY = [
 ]
 
 _item_list = {"type": "array", "items": {"type": "string", "enum": ITEM_VOCABULARY}}
+# "blocked": a hand/arm/body is covering the area → the caller ignores this frame (occlusion check;
+# far better at hands seen from above than YOLO's "person" class).
 COMPARE_SCHEMA = {
     "type": "object",
-    "properties": {"added": _item_list, "removed": _item_list, "present": _item_list},
-    "required": ["added", "removed", "present"],
+    "properties": {"blocked": {"type": "boolean"},
+                   "added": _item_list, "removed": _item_list, "present": _item_list},
+    "required": ["blocked", "added", "removed", "present"],
     "additionalProperties": False,
 }
 LIST_SCHEMA = {
     "type": "object",
-    "properties": {"present": _item_list},
-    "required": ["present"],
+    "properties": {"blocked": {"type": "boolean"}, "present": _item_list},
+    "required": ["blocked", "present"],
     "additionalProperties": False,
 }
+
+HINT_TEXT = """
+Hint from a basic object detector that is often wrong on these images (treat it with a grain of salt:
+use it only as a pointer to look more carefully, and report only what you can see yourself): {hints}."""
+
+BLOCKED_RULE = """Set "blocked" to true if a hand, arm, body or other large object is covering part of the area in the
+image you are judging, so you can't reliably tell which items are there; otherwise false."""
 
 COMPARE_PROMPT = """These are two crops of the same "{zone}" area in a home, taken by a fixed low-resolution security camera.
 Image 1 is BEFORE (last clean view). Image 2 is AFTER (now).
@@ -62,11 +73,13 @@ Items previously recorded in this area: {known}.
 
 Which personal items from the allowed list were added, which were removed, and which are present in AFTER?
 Small items matter most (keys, wallet, AirPods case, charger cable/brick). Ignore lighting changes, shadows and
-small shifts of an item that stayed. Only report an item when you can actually see it; when unsure, leave it out."""
+small shifts of an item that stayed. Only report an item when you can actually see it; when unsure, leave it out.
+""" + BLOCKED_RULE.replace("the image you are judging", "AFTER")
 
 LIST_PROMPT = """This is a crop of the "{zone}" area in a home, taken by a fixed low-resolution security camera.
 Which personal items from the allowed list are visible? Small items matter most (keys, wallet, AirPods case,
-charger cable/brick). Only report items you can actually see; when unsure, leave it out."""
+charger cable/brick). Only report items you can actually see; when unsure, leave it out.
+""" + BLOCKED_RULE
 
 _client = None
 
@@ -83,15 +96,20 @@ def _jpeg_bytes(img_or_bytes):
     return buf.getvalue()
 
 
-def compare_zone_crops(before, after, known_items=(), zone_name="zone"):
+def _with_hints(prompt, hints):
+    """hints: YOLO guesses inside the zone, e.g. ["person 0.45", "cell phone 0.38"] (may be empty)."""
+    return prompt + (HINT_TEXT.format(hints=", ".join(hints)) if hints else "")
+
+
+def compare_zone_crops(before, after, known_items=(), zone_name="zone", hints=()):
     """before/after: JPEG bytes, path, or PIL image of the same zone. Returns dict or None."""
-    prompt = COMPARE_PROMPT.format(zone=zone_name, known=", ".join(known_items) or "none")
+    prompt = _with_hints(COMPARE_PROMPT.format(zone=zone_name, known=", ".join(known_items) or "none"), hints)
     return _call(prompt, [_jpeg_bytes(before), _jpeg_bytes(after)], COMPARE_SCHEMA, "compare")
 
 
-def list_zone_items(crop, zone_name="zone"):
-    """First inventory of a zone (no baseline yet). Returns {"present": [...]} or None."""
-    return _call(LIST_PROMPT.format(zone=zone_name), [_jpeg_bytes(crop)], LIST_SCHEMA, "list")
+def list_zone_items(crop, zone_name="zone", hints=()):
+    """First inventory of a zone (no baseline yet). Returns {"blocked", "present": [...]} or None."""
+    return _call(_with_hints(LIST_PROMPT.format(zone=zone_name), hints), [_jpeg_bytes(crop)], LIST_SCHEMA, "list")
 
 
 def _call(prompt, images, schema, kind):
@@ -170,4 +188,7 @@ def _call_openai(prompt, images, schema):
 
 def _clean(d):
     """Lower-case, keep only vocabulary items, de-duplicate (belt and braces on top of the schema)."""
-    return {k: sorted({i.lower() for i in v if i.lower() in ITEM_VOCABULARY}) for k, v in d.items()}
+    out = {k: sorted({i.lower() for i in v if i.lower() in ITEM_VOCABULARY})
+           for k, v in d.items() if isinstance(v, list)}
+    out["blocked"] = bool(d.get("blocked", False))
+    return out

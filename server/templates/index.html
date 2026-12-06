@@ -61,7 +61,10 @@
     function camCard(cam, now) {
         const f = cam.frame;
         const saved = cam.captured > 0 ? `${Math.round(100 * (1 - cam.sent / cam.captured))}%` : '–';
-        const objs = f ? f.detections.map(d => d.class).join(', ') || 'nothing' : '–';
+        // Small items (keys, wallet…) aren't in YOLO's classes: Claude checks them per zone (zones.py)
+        const zoneItems = cam.zones.length
+            ? cam.zones.map(z => `${esc(z.name)}: ${esc(z.items.join(', ') || 'empty')}`).join(' · ')
+            : '<i>no zones drawn — items are only tracked inside zones</i>';
         return `<div class="cam-card">
             <div class="cam-header">
                 <span class="cam-name">${esc(cam.name)}</span>
@@ -73,7 +76,7 @@
             <div class="cam-info">
                 ${f ? `<b>${esc(f.kind)}</b> frame #${f.id} · ${fmtAgo(f.ts, now)}${f.preset ? ` · preset ${f.preset}` : ''}
                     · YOLO ${f.inference_ms ?? '–'}ms ${f.person_present ? '· <span class="person-flag">PERSON</span>' : ''}<br>
-                    Sees: ${esc(objs)}<br>` : ''}
+                    Zone items: ${zoneItems}<br>` : ''}
                 Last seen ${fmtAgo(cam.last_seen, now)} · RSSI ${cam.rssi ?? '?'} dBm · ${cam.frames_last_min} frames/min
                 · sent ${cam.sent}/${cam.captured} (saved ${saved})
             </div>

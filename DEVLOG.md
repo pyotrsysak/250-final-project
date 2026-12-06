@@ -160,3 +160,20 @@ in < 2 s, both via `mosquitto_pub` and the dashboard button.
   (correct order gives a far smoother image; wrong order scrambles green bits).
 - Commands silently vanished: the winget Mosquitto installer also starts a **Windows service** bound to 127.0.0.1/::1:1883,
   so `mosquitto_pub` (localhost) talked to the service, not our LAN broker. Fix: stop/disable the service; publish via LAN IP.
+
+## [both] Integration on the phone hotspot + YOLO demoted to a hint (Dec 5, 2026, ~5:50 PM)
+
+**Integration:** Mac server on the iPhone hotspot (172.20.10.3, mDNS `Ryans-MacBook-Pro-244.local` resolves; macOS firewall off). All 3 cams flashed with M4 firmware and online; they reconnect by themselves after a server/broker restart (MQTT retry every 5 s). On-device filtering so far: cam1 sent 7 of 5072 captured frames, cam2 19/3466, cam3 6/4159 (>99% never leave the camera).
+
+**What broke and why:**
+- "It's not detecting anything": first frames were taken while handling the cams (faces filling the frame, ceilings). YOLO found a person in 2 of ~60 such frames. No zone was drawn, so the LLM never ran. Claude given the same frame's desk crop answered `["phone"]` in 4 s.
+- YOLO's object labels were wrong on our frames: pull-up bar → "clock 0.42", person → "cat", wall → "tv 0.64". YOLO can only answer with one of its 80 COCO labels, so anything it doesn't know becomes the nearest wrong one.
+- All frames are washed out (contrast std 10–30 vs ~50+ for a normal photo); check lenses for a protective film.
+
+**Decision: YOLO is a hint, Claude is the authority.**
+- `detect.py` splits YOLO output: `detections` = person boxes only (drawn on dashboard/Telegram, used by rules); `hints` = every other class, never shown, only passed to the LLM.
+- Zones: a *confident* person (≥ 0.6) over a zone still skips it (no LLM call, saves money). Weaker YOLO guesses inside a zone go into the LLM prompt as "often wrong, grain of salt" hints. The LLM now also returns `blocked` (hand/arm/body covering the zone) → frame ignored, clean baseline kept. First inventory is only taken from an unblocked frame.
+- Intrusion = **any motion** (camera sends start/during) while away, not "YOLO saw a person". YOLO only changes the wording ("Person detected" vs "Motion"). Departure for the demo = `/away` or the dashboard button (runs the forgotten-item check); auto-departure stays for cameras that can see people.
+- Dashboard caption: "Zone items" (what Claude found per zone) instead of YOLO's object list.
+
+**Tests (real Claude):** hand pasted over the phone → `blocked: true`; unchanged scene + bogus hints "clock, toilet" → `present: [phone]`, nothing added; empty shelf + misleading hint "cell phone 0.41" → `present: []`. Rules harness updated for motion-based intrusion: all checks pass (incl. motion while YOLO skipped a frame for backlog).

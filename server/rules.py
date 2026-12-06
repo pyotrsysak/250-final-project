@@ -3,8 +3,13 @@
 """Rules engine: presence, departure, away mode, forgotten items, intrusion, cooldowns (CLAUDE.md §6.5).
 
 "Log everything, push only what matters": every rule writes an event to SQLite (and MQTT); only
-these push a Telegram alert: forgotten item on departure, person while away, item removed while
-away, laptop unplugged / low battery while away. Each (type, zone/cam, item) alerts at most once
+these push a Telegram alert: forgotten item on departure, motion while away (intrusion), item removed
+while away, laptop unplugged / low battery while away.
+
+Intrusion = any camera reports MOTION (a start/during frame from its on-device change detection)
+while away. It doesn't depend on YOLO recognizing a person; a YOLO person box only makes the alert
+text more specific. Departure is usually triggered with /away or the dashboard button (that also
+runs the forgotten-item check); the automatic version below needs a camera that can see people. Each (type, zone/cam, item) alerts at most once
 per ALERT_COOLDOWN_SECONDS.
 
 Presence / departure — why it is NOT just "no person for N seconds":
@@ -31,7 +36,8 @@ log = logging.getLogger(__name__)
 # --- Configuration (.env) ---
 DEPARTURE_TIMEOUT_S = float(os.getenv('DEPARTURE_SECONDS', 20))   # all views clear this long → departure
 COOLDOWN_S = float(os.getenv('ALERT_COOLDOWN_SECONDS', 300))      # same alert at most once per 5 min
-INTRUSION_MIN_CONF = float(os.getenv('INTRUSION_MIN_CONF', 0.5))  # person confidence needed for an intrusion alert
+INTRUSION_MIN_CONF = float(os.getenv('INTRUSION_MIN_CONF', 0.5))  # YOLO person conf to say "person" (vs "motion")
+MOTION_KINDS = ("start", "during")   # frames the camera only sends when its change detection fired
 SETTLE_WAIT_MAX_S = float(os.getenv('SETTLE_WAIT_MAX_S', 30))     # after departure, wait this long at most for zones
 BATTERY_LOW_PCT = float(os.getenv('BATTERY_LOW_PCT', 20))
 # After a *manual* /away the user is usually still walking out the door: don't flag them as an
@@ -117,26 +123,26 @@ def go_away(reason="departure", t0=None, clear_for=None):
 def on_frame(frame, yolo):
     """Called by the YOLO pipeline for every processed frame."""
     global _present, _last_person_seen, _all_clear_since
-    if yolo.get("skipped") or yolo.get("error"):
-        return   # no detection ran → this frame tells us nothing about presence
-    persons = [d for d in yolo.get("detections", []) if d["class"] == "person"]
+    yolo_ran = not (yolo.get("skipped") or yolo.get("error"))   # skipped → says nothing about presence
+    persons = [d for d in yolo.get("detections", []) if d["class"] == "person"] if yolo_ran else []
+    newly_present = False
     with _lock:
-        _cam_view[frame["cam_id"]] = {"ts": frame["ts"], "person": bool(persons),
-                                      "kind": frame["kind"], "frame_id": frame["id"]}
-        if not persons:
-            return
-        _last_person_seen = frame["ts"]
-        _all_clear_since = None
-        newly_present = not _present and not _away_mode
-        if newly_present:
-            _present = True
+        if yolo_ran:
+            _cam_view[frame["cam_id"]] = {"ts": frame["ts"], "person": bool(persons),
+                                          "kind": frame["kind"], "frame_id": frame["id"]}
+        if persons:
+            _last_person_seen = frame["ts"]
+            _all_clear_since = None
+            newly_present = not _present and not _away_mode
+            if newly_present:
+                _present = True
         away, armed_at = _away_mode, _armed_at
     if newly_present:
         log_event('person_entered', frame_id=frame["id"], details={"cam_id": frame["cam_id"]})
-    if away and frame["ts"] > armed_at:
-        best = max(d["confidence"] for d in persons)
-        if best >= INTRUSION_MIN_CONF:
-            check_intrusion(frame, yolo, best)
+    # Intrusion: the camera saw motion while we're away (YOLO not required)
+    if away and frame["ts"] > armed_at and frame["kind"] in MOTION_KINDS:
+        best = max((d["confidence"] for d in persons), default=None)
+        check_intrusion(frame, yolo, best)
 
 
 def on_item_removed(zone, item, frame, event_id):
@@ -266,20 +272,24 @@ def check_forgotten_items(t0=None):
 
 
 # ------------------------------------------------------------------ other alerts
-def check_intrusion(frame, yolo, confidence):
-    """Away mode + person detected → intrusion alert with the annotated frame (cooldown per camera)."""
+def check_intrusion(frame, yolo, person_conf=None):
+    """Away mode + motion on a camera → intrusion alert with the frame (cooldown per camera).
+    person_conf: best YOLO person confidence in the frame, if any (only changes the wording)."""
     cam_id = frame["cam_id"]
     if _in_cooldown('intrusion', cam_id, None):
         return False
     _set_cooldown('intrusion', cam_id, None)
+    person = person_conf is not None and person_conf >= INTRUSION_MIN_CONF
     event_id = log_event('intrusion', frame_id=frame["id"],
-                         details={"cam_id": cam_id, "confidence": round(confidence, 2)})
+                         details={"cam_id": cam_id, "kind": frame["kind"],
+                                  "person_conf": round(person_conf, 2) if person_conf is not None else None})
     from server import notify
     from server.annotate import annotate
-    notify.send_alert(f"🚨 Person detected on cam{cam_id} while you're away. If that's you, send /home.",
+    what = "Person detected" if person else "Motion"
+    notify.send_alert(f"🚨 {what} on cam{cam_id} while you're away. If that's you, send /home.",
                       photo=annotate(frame["path"], yolo.get("detections", [])),
                       event_id=event_id, t_origin=frame["ts"])
-    log.info(f"[rules] Intrusion on cam {cam_id} (conf {confidence:.2f})")
+    log.info(f"[rules] Intrusion on cam {cam_id}: {what.lower()} ({frame['kind']} frame)")
     return True
 
 

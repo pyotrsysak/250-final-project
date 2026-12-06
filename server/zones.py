@@ -4,8 +4,11 @@
 
 For every `settled` (or `patrol`) frame, after YOLO, each zone of that camera/preset goes through:
 
-  1. Occluded?  A YOLO person box overlaps the zone → skip. The baseline stays frozen; we never
-                diff against a frame where someone's arm/body is in the way.
+  1. Occluded?  A *confident* YOLO person box (≥ PERSON_SKIP_CONF) overlaps the zone → skip, no LLM
+                call. The baseline stays frozen; we never diff against a frame where someone's
+                arm/body is in the way. Weaker YOLO guesses (any class) inside the zone are only
+                passed to the LLM as "grain of salt" hints, and the LLM reports "blocked" itself
+                (it's much better at hands seen from above than YOLO).
   2. No baseline yet → this clean frame becomes the baseline, and the LLM takes a first inventory.
   3. Cheap pixel diff (zone crop vs clean-baseline crop, 64x64 grayscale, brightness-normalized).
        below ZONE_CHANGE_FRAC → nothing happened; baseline is refreshed so slow lighting drift
@@ -39,6 +42,7 @@ DIFF_KINDS = {"settled", "patrol"}                              # frames that ma
 DIFF_SIZE = (64, 64)                                            # zone crops compared at this size
 PIXEL_DELTA = int(os.getenv("ZONE_PIXEL_DELTA", 25))           # per-pixel change (0-255) that counts
 ZONE_CHANGE_FRAC = float(os.getenv("ZONE_CHANGE_FRAC", 0.03))   # fraction of changed pixels → "changed"
+PERSON_SKIP_CONF = float(os.getenv("PERSON_SKIP_CONF", 0.6))    # YOLO person this sure over a zone → skip w/o LLM
 
 _q = queue.Queue()
 _worker = None
@@ -85,19 +89,22 @@ def process_frame(frame, yolo):
         return
     img = Image.open(frame["path"]).convert("RGB")
     W, H = img.size
-    dets = yolo.get("detections", [])
+    persons = yolo.get("detections", [])
+    sure_persons = [d for d in persons if d["confidence"] >= PERSON_SKIP_CONF]
+    guesses = persons + yolo.get("hints", [])
 
     for z in zones:
-        if is_zone_occluded(z, dets, W, H):
+        if is_zone_occluded(z, sure_persons, W, H):
             log.info(f"[zones] '{z['name']}' occluded by a person in frame {frame['id']} → baseline frozen")
             record_metric("zone_occluded", 1)
             continue
 
         crop = crop_zone(img, z)
         base = get_baseline(z["id"])
+        hints = [f"{d['class']} {d['confidence']:.2f}" for d in guesses if _overlaps(z, d, W, H)]
 
         if base is None:
-            _first_baseline(z, frame, crop)
+            _first_baseline(z, frame, crop, hints)
             continue
 
         base_crop = crop_zone(Image.open(base["path"]).convert("RGB"), z)
@@ -105,6 +112,8 @@ def process_frame(frame, yolo):
         record_metric("zone_diff_frac", frac)
 
         if frac < ZONE_CHANGE_FRAC:
+            if any(h.startswith("person") for h in hints):
+                continue                            # unsure person over the zone: don't adopt as baseline
             update_baseline(z["id"], frame["id"])   # unchanged: follow slow lighting drift
             log.info(f"[zones] '{z['name']}' unchanged (diff {frac:.3f} < {ZONE_CHANGE_FRAC})")
             continue
@@ -113,9 +122,14 @@ def process_frame(frame, yolo):
         from server import llm
         state = get_zone_state(z["id"])
         known = state["items"] if state else []
-        result = llm.compare_zone_crops(base_crop, crop, known, z["name"])
+        result = llm.compare_zone_crops(base_crop, crop, known, z["name"], hints)
         if result is None:
             log.warning(f"[zones] LLM failed for '{z['name']}' — keeping old baseline, will retry next settled frame")
+            continue
+        if result["blocked"]:
+            # A hand/arm YOLO didn't catch is over the zone → same as occluded: baseline stays frozen
+            log.info(f"[zones] '{z['name']}' blocked (Claude) in frame {frame['id']} → baseline frozen")
+            record_metric("zone_occluded_llm", 1)
             continue
 
         from server import rules
@@ -130,14 +144,18 @@ def process_frame(frame, yolo):
         update_baseline(z["id"], frame["id"])
 
 
-def _first_baseline(z, frame, crop):
-    """New zone (or after /recalibrate): this clean frame is the baseline; take an inventory."""
-    update_baseline(z["id"], frame["id"])
+def _first_baseline(z, frame, crop, hints=()):
+    """New zone (or after /recalibrate): this clean frame becomes the baseline + first inventory.
+    If the LLM fails or says the zone is blocked, no baseline is set → retried on the next settled frame."""
     from server import llm
-    result = llm.list_zone_items(crop, z["name"])
-    if result is not None:
-        update_zone_state(z["id"], result["present"], frame["id"])
-        log.info(f"[zones] '{z['name']}' baseline set (frame {frame['id']}), inventory: {result['present']}")
+    result = llm.list_zone_items(crop, z["name"], hints)
+    if result is None or result["blocked"]:
+        log.info(f"[zones] '{z['name']}' first inventory {'blocked' if result else 'failed'} "
+                 f"(frame {frame['id']}) → will retry on the next settled frame")
+        return
+    update_baseline(z["id"], frame["id"])
+    update_zone_state(z["id"], result["present"], frame["id"])
+    log.info(f"[zones] '{z['name']}' baseline set (frame {frame['id']}), inventory: {result['present']}")
 
 
 def diff_fraction(a, b):
@@ -176,17 +194,18 @@ def jpeg_bytes(img):
     return buf.getvalue()
 
 
-def is_zone_occluded(zone, yolo_detections, image_width, image_height):
-    """True if any YOLO person box overlaps this zone."""
+def _overlaps(zone, det, image_width, image_height):
+    """Does a YOLO box (pixels) overlap a zone (normalized)?"""
     zx1, zy1 = zone['x'] * image_width, zone['y'] * image_height
     zx2, zy2 = (zone['x'] + zone['w']) * image_width, (zone['y'] + zone['h']) * image_height
-    for det in yolo_detections:
-        if det['class'] != 'person':
-            continue
-        px1, py1, px2, py2 = det['bbox']
-        if px1 < zx2 and px2 > zx1 and py1 < zy2 and py2 > zy1:
-            return True
-    return False
+    px1, py1, px2, py2 = det['bbox']
+    return px1 < zx2 and px2 > zx1 and py1 < zy2 and py2 > zy1
+
+
+def is_zone_occluded(zone, yolo_detections, image_width, image_height):
+    """True if any YOLO person box overlaps this zone."""
+    return any(d['class'] == 'person' and _overlaps(zone, d, image_width, image_height)
+               for d in yolo_detections)
 
 
 def get_baseline(zone_id):

@@ -2,10 +2,17 @@
 
 """YOLOv8n wrapper (pretrained COCO, no training).
 
-Used for two things:
-  1. Is a person in the frame? (drives occlusion handling + departure/intrusion rules)
-  2. Which COCO objects are visible? (cell phone, laptop, backpack, bottle, cup, book, ...)
-Small items not in COCO (keys, wallet, AirPods) are handled by the vision LLM in llm.py.
+YOLO is a fast, free HINT, not the authority:
+  "detections" = person boxes only → occlusion, auto-departure, "person" wording on motion alerts,
+                 the boxes drawn on the dashboard / Telegram photos.
+  "hints"      = every other COCO class it thinks it sees → passed to the vision LLM (zones.py/llm.py)
+                 for objects inside a zone, explicitly marked as unreliable. Never shown or acted on
+                 by themselves.
+
+Why: on our low-res, washed-out home-camera frames its object labels were mostly wrong (a pull-up
+bar came back as "clock 0.42", a person as "cat"). YOLO can only ever answer with one of its 80
+labels, so anything it doesn't know becomes the nearest wrong one. Item recognition (keys, wallet,
+phone, ...) is the LLM's job; a YOLO guess can only point it at something to double-check.
 """
 
 import os
@@ -51,8 +58,9 @@ def run_yolo(image_path):
     Returns:
         {
             "person_present": bool,
-            "detections": [{"class": str, "confidence": float,
+            "detections": [{"class": "person", "confidence": float,
                             "bbox": [x1,y1,x2,y2] (pixels), "bbox_n": [x1,y1,x2,y2] (0-1)}],
+            "hints": [same shape, every non-person class: unreliable, only fed to the LLM],
             "img_w": int, "img_h": int,
             "inference_ms": float
         }
@@ -62,7 +70,7 @@ def run_yolo(image_path):
     results = model(image_path, verbose=False, conf=CONF_THRESH, device=DEVICE, imgsz=IMG_SIZE)
     inference_ms = (time.time() - t0) * 1000
 
-    detections = []
+    detections, hints = [], []
     person_present = False
     img_h, img_w = 0, 0
 
@@ -71,7 +79,7 @@ def run_yolo(image_path):
         for box in r.boxes:
             cls_name = r.names[int(box.cls[0])]
             x1, y1, x2, y2 = box.xyxy[0].tolist()
-            detections.append({
+            (detections if cls_name == "person" else hints).append({
                 "class": cls_name,
                 "confidence": round(float(box.conf[0]), 3),
                 "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
@@ -81,11 +89,12 @@ def run_yolo(image_path):
             if cls_name == "person":
                 person_present = True
 
-    summary = ", ".join(f"{d['class']}({d['confidence']:.2f})" for d in detections) or "nothing"
+    summary = ", ".join(f"{d['class']}({d['confidence']:.2f})" for d in detections + hints) or "nothing"
     log.info(f"[detect] {inference_ms:.0f}ms person={person_present} → {summary}")
     return {
         "person_present": person_present,
         "detections": detections,
+        "hints": hints,
         "img_w": img_w,
         "img_h": img_h,
         "inference_ms": round(inference_ms, 1),

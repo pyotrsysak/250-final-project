@@ -33,6 +33,7 @@ PORT = int(os.getenv('SERVER_PORT', 8000))  # not 5000: macOS AirPlay Receiver o
 FRAMES_DIR = os.path.join(os.path.dirname(__file__), '..', os.getenv('FRAMES_DIR', 'frames'))
 
 app = Flask(__name__)
+app.config["TEMPLATES_AUTO_RELOAD"] = True   # dashboard edits show up on refresh, no restart
 
 # Ensure frames directory exists
 Path(FRAMES_DIR).mkdir(parents=True, exist_ok=True)
@@ -360,7 +361,8 @@ def api_live():
                 "id": row['id'], "url": f"/frames/{os.path.basename(row['path'])}",
                 "ts": row['ts'], "kind": row['kind'], "preset": row['preset'],
                 "person_present": bool(row['person_present']),
-                "detections": yolo.get('detections', []),
+                # person boxes only (older frames may still hold YOLO's other, unreliable classes)
+                "detections": [d for d in yolo.get('detections', []) if d.get('class') == 'person'],
                 "img_w": yolo.get('img_w'), "img_h": yolo.get('img_h'),
                 "inference_ms": yolo.get('inference_ms'),
             }
