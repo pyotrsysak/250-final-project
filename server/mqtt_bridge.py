@@ -1,102 +1,97 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
-"""MQTT bridge between the server and the camera nodes (local Mosquitto).
 
-    import mqtt_bridge
-    mqtt_bridge.start()                          # once, at server startup (status -> SQLite)
-    mqtt_bridge.send_cmd(2, {"snap": True})      # from Flask / Telegram bot
-    mqtt_bridge.publish_event({...})             # rules engine -> home/events
+"""MQTT bridge — subscribes to camera status, publishes commands and events."""
 
-Topics (CLAUDE.md §5):
-    home/cam/{id}/cmd     <- server   {"snap":true} {"recalibrate":true} {"threshold":0.07} {"mask":[[x,y,w,h]]}
-    home/cam/{id}/status  -> server   retained, every 10 s; {"online":false} is the cam's Last Will
-    home/events           <- server   every logged event as JSON
-"""
-import json
-import logging
 import os
-import threading
+import json
 import time
-
+import logging
+import threading
 import paho.mqtt.client as mqtt
+from dotenv import load_dotenv
 
-import db
+load_dotenv()
+log = logging.getLogger(__name__)
 
-log = logging.getLogger("mqtt")
+BROKER = os.getenv('MQTT_BROKER', 'localhost')
+PORT = int(os.getenv('MQTT_PORT', 1883))
+
+# Topics
+TOPIC_CAM_STATUS = "home/cam/{id}/status"
+TOPIC_CAM_CMD = "home/cam/{id}/cmd"
+TOPIC_EVENTS = "home/events"
+TOPIC_BATTERY = "home/laptop/battery"
+TOPIC_PLUG_CMD = "home/plug/cmd"
+
 _client = None
-_lock = threading.Lock()
 
 
 def _on_connect(client, userdata, flags, reason_code, properties=None):
-    log.info("MQTT connected (%s), subscribing home/cam/+/status", reason_code)
-    client.subscribe("home/cam/+/status")
+    if reason_code == 0:
+        log.info("[mqtt] Connected to broker")
+        # Subscribe to all camera status topics
+        client.subscribe("home/cam/+/status")
+    else:
+        log.error(f"[mqtt] Connection failed with code {reason_code}")
 
 
-def _on_message(client, userdata, msg):
+def _on_message(client, userdata, msg, properties=None):
     try:
-        cam_id = int(msg.topic.split("/")[2])
-        status = json.loads(msg.payload)
-    except (ValueError, IndexError):
-        log.warning("bad status on %s: %r", msg.topic, msg.payload[:200])
-        return
-    if status.get("online") is False:
-        log.warning("cam %s went OFFLINE (last will)", cam_id)
-        db.execute(
-            "INSERT INTO cameras(id,name,status_json) VALUES (?,?,?) "
-            "ON CONFLICT(id) DO UPDATE SET status_json=excluded.status_json",
-            (cam_id, f"cam{cam_id}", msg.payload.decode()),
-        )
-        return
-    db.execute(
-        "INSERT INTO cameras(id,name,last_seen,rssi,status_json) VALUES (?,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen, rssi=excluded.rssi, "
-        "status_json=excluded.status_json",
-        (cam_id, f"cam{cam_id}", time.time(), status.get("rssi"), msg.payload.decode()),
-    )
-    cap, sent = status.get("captured"), status.get("sent")
-    if cap:
-        db.add_metric(f"cam{cam_id}_sent_ratio", sent / cap)
+        payload = json.loads(msg.payload.decode())
+        log.debug(f"[mqtt] {msg.topic}: {payload}")
+
+        # Handle camera status updates
+        if msg.topic.startswith("home/cam/") and msg.topic.endswith("/status"):
+            cam_id = msg.topic.split("/")[2]
+            # Firmware publishes status *retained* with Last Will {"online":false}. Neither the LWT nor a stale
+            # retained copy (delivered on subscribe) means the camera is alive -> don't refresh last_seen.
+            if payload.get("online") is False or msg.retain:
+                log.info(f"[mqtt] cam {cam_id}: {'offline (last will)' if payload.get('online') is False else 'stale retained status ignored'}")
+                return
+            from server.db import get_db
+            db = get_db()
+            db.execute(
+                "UPDATE cameras SET last_seen=?, rssi=?, uptime=?, heap=?, "
+                "captured=COALESCE(?, captured), sent=COALESCE(?, sent) WHERE id=?",
+                (time.time(), payload.get('rssi'), payload.get('uptime'), payload.get('heap'),
+                 payload.get('captured'), payload.get('sent'), int(cam_id))
+            )
+            db.commit()
+            db.close()
+    except Exception as e:
+        log.error(f"[mqtt] Error handling message: {e}")
 
 
-def _get_client(subscribe_status=False):
-    """Lazily create one client per process. connect_async + loop_start = auto-reconnect,
-    and the server still runs if Mosquitto is down."""
+def start_mqtt():
+    """Start the MQTT client in a background thread."""
     global _client
-    with _lock:
-        if _client is None:
-            c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"server-{os.getpid()}")
-            if subscribe_status:
-                c.on_connect = _on_connect
-                c.on_message = _on_message
-            c.connect_async(os.getenv("MQTT_HOST", "localhost"), int(os.getenv("MQTT_PORT", "1883")))
-            c.loop_start()
-            _client = c
-        return _client
+    _client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    _client.on_connect = _on_connect
+    _client.on_message = _on_message
+
+    try:
+        _client.connect(BROKER, PORT, keepalive=60)
+        _client.loop_start()
+        log.info(f"[mqtt] Started, connecting to {BROKER}:{PORT}")
+    except Exception as e:
+        log.warning(f"[mqtt] Could not connect to broker: {e}. MQTT features disabled.")
+        _client = None
 
 
-def start():
-    """Call once in the Flask process: subscribes to camera status and stores it in SQLite."""
-    _get_client(subscribe_status=True)
+def publish(topic, payload):
+    """Publish a JSON message."""
+    if _client is None:
+        return
+    _client.publish(topic, json.dumps(payload))
 
 
-def send_cmd(cam_id, payload: dict):
-    _get_client().publish(f"home/cam/{cam_id}/cmd", json.dumps(payload))
-    log.info("cmd -> cam %s: %s", cam_id, payload)
+def send_cam_command(cam_id, command_dict):
+    """Send a command to a specific camera."""
+    topic = TOPIC_CAM_CMD.format(id=cam_id)
+    publish(topic, command_dict)
+    log.info(f"[mqtt] Sent command to cam {cam_id}: {command_dict}")
 
 
-def publish_event(event: dict):
-    _get_client().publish("home/events", json.dumps(event))
-
-
-def wait_for_frame(cam_id, kind="snap", after_ts=None, timeout=8.0):
-    """For /snap: send {"snap":true} first, then call this. Returns the new frames row or None."""
-    after_ts = after_ts or time.time()
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        rows = db.query(
-            "SELECT * FROM frames WHERE cam_id=? AND kind=? AND ts>? ORDER BY id DESC LIMIT 1",
-            (cam_id, kind, after_ts),
-        )
-        if rows:
-            return rows[0]
-        time.sleep(0.2)
-    return None
+def publish_event(event_dict):
+    """Publish an event to the events topic."""
+    publish(TOPIC_EVENTS, event_dict)

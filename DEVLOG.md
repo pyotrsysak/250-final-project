@@ -1,6 +1,8 @@
-# DEVLOG
+# Dev Log — "Did I Forget It?"
 
-## 2026-12-05 (Sat) ~14:30 — M0 scaffold + M1 firmware
+Entries tagged by who did the work: [firmware] = Partner A, [server] = Partner B.
+
+## [firmware] 2026-12-05 (Sat) ~14:30 — M0 scaffold + M1 firmware
 
 **Did**
 - Repo scaffold: `.gitignore`, `.env.example`, `requirements.txt`, `server/schema.sql`, `server/db.py`.
@@ -22,7 +24,19 @@ non-JPEG body correctly rejected with 400.
 - Camera at VGA / JPEG q12, `CAMERA_GRAB_LATEST` so every capture is fresh, PSRAM frame buffers.
 - One SQLite connection per call + WAL mode → safe across Flask/MQTT/bot threads with no ORM.
 
-## 2026-12-05 (Sat) — first flash (cam 2)
+## [server] M0 — Scaffold (Dec 5, 2026)
+
+**What:** Created server-dev branch with full project scaffold: Flask app with `/api/frame` endpoint, SQLite schema, YOLO/LLM/bot/MQTT stubs, fake_cam.py for testing without hardware, minimal web dashboard.
+
+**Decisions:**
+- HTTP for images (too large for MQTT), MQTT for commands/status (lightweight pub/sub).
+- SQLite for simplicity — no ORM, just raw SQL via a thin db.py helper.
+- fake_cam.py posts webcam frames using the same protocol as real ESP32 cameras, so server development doesn't block on firmware.
+- All thresholds/timings configurable via constants at top of files.
+
+**Status:** Flask serves frames, fake_cam posts to /api/frame, frames saved to disk + SQLite, dashboard shows latest frame per camera.
+
+## [firmware] 2026-12-05 (Sat) — first flash (cam 2)
 
 - Arduino ESP32 core **3.3.13** (not 4.0.0: brand-new major, same risk that made us skip ESP-IDF 6.0 for
   the camera driver). Sketch compiles: 1.1 MB / 3 MB app partition.
@@ -31,7 +45,42 @@ non-JPEG body correctly rejected with 400.
   After upload, tap RST once to leave download mode.
 - **Pin map confirmed**: `Camera OK. Sensor PID=0x3660`, PSRAM = 8 MB detected. ESP32S3_EYE map works on the FORIOT board.
 
-## 2026-12-05 (Sat) ~15:30 — ✅ M1: real camera end-to-end
+## [server] M2 — Detection loop (Dec 5, 2026, ~3 PM)
+
+**What:** YOLOv8n (pretrained COCO, CPU) runs on every incoming frame. Results (`person_present`, boxes, inference ms) go into `frames.yolo_json`; `yolo_ms` and `pipeline_lag_ms` go into `metrics`. Live dashboard polls `/api/live` every 1 s and draws person/object boxes + zone rectangles as an SVG overlay. Camera `captured`/`sent` counters (from HTTP headers and MQTT status) are stored per camera → "bandwidth saved" on the dashboard.
+
+**Decisions:**
+- **YOLO runs in one background worker thread (`server/pipeline.py`), not in the HTTP handler.** The ESP32's POST returns in a few ms instead of waiting ~40 ms+ for inference, so cameras never stall. One worker = no 3× parallel inference fighting over the CPU, and frames are processed in arrival order (matters for baselines in M5).
+- **Backpressure:** if ≥4 frames are queued, `during` frames skip YOLO. `start`/`settled`/`snap`/`patrol` are always processed because zone + rules logic needs them.
+- `pipeline.wait_for_frame(cam, after_ts)` lets the Telegram `/snap` command (M3) block until the requested photo arrives and is processed.
+- Measured: YOLOv8n ≈ 33–45 ms/frame on CPU (M-series MacBook), ~3.6 s one-time warmup at startup.
+
+**What broke / fixes:**
+- Port 5000 is owned by macOS AirPlay Receiver (ControlCenter) → **server now runs on port 8000.** Firmware `config.h` must use 8000.
+- `brew services start mosquitto` failed: Homebrew ships no config file. Added `server/mosquitto.conf` (listener on 0.0.0.0:1883, anonymous — Mosquitto 2.x only listens on localhost by default, so ESP32s couldn't connect). `run_server.sh` starts it.
+- `tools/fake_cam.py` from M0 had a `SyntaxError` (`global` after use) — fixed.
+
+## [server] M3 — Telegram vertical slice (Dec 5, 2026, ~3 PM)
+
+**What:** Bot with `/snap [cam|zone]`, `/status`, `/where`, `/history`, `/away`, `/home`, `/battery`, `/recalibrate`, `/testalert`, `/help`. Push alerts go through a new `server/notify.py`. `fake_cam.py` now subscribes to `home/cam/{id}/cmd` and answers `{"snap":true}` like the real firmware will.
+
+**How `/snap` works:** bot publishes `{"snap":true}` (plus `{"goto":N}` first for a cam-1 patrol zone) → camera POSTs a `snap` frame → YOLO worker processes it → `pipeline.wait_for_frame()` wakes the bot → reply with the photo, YOLO boxes + zones drawn on it (or cropped to the zone for `/snap desk`). If the camera doesn't answer in 8 s, the bot replies with the latest stored frame and says how old it is.
+
+**Decisions:**
+- **Long polling** (bot makes outbound requests to Telegram) → works on the phone hotspot / any network, no port forwarding or public IP.
+- **Push alerts are separate from the bot.** `notify.send_alert()` uses Telegram's plain HTTPS Bot API from its own sender thread, so the rules engine / YOLO worker can fire alerts from any thread without touching the bot's asyncio loop, and a slow upload never blocks processing. It records `alert_latency_ms` and marks `events.notified`.
+- **Allowlist:** only IDs in `TELEGRAM_ALLOWED_IDS` get answers; anyone else is ignored but their ID is logged — which is also how we find our own IDs.
+- Bot handlers wrapped so one exception replies "⚠️ Something broke" instead of killing the bot.
+
+**Measured:** `/snap` end-to-end with fake_cam on localhost ≈ 0.08 s (MQTT → POST → YOLO → photo ready). Real cameras will add Wi-Fi + capture time.
+
+**What broke / fixes:**
+- python-telegram-bot's `run_polling()` in a background thread needs its own event loop and `stop_signals=None` (signal handlers only work in the main thread).
+- First `/snap` test timed out because Mosquitto wasn't running — the 8 s fallback kicked in as designed.
+- **Security fix:** `httpx` (inside python-telegram-bot) logs every request URL at INFO, and Telegram URLs contain the bot token → the token was printed in the server log. Set the `httpx` logger to WARNING in `app.py`.
+- **Live test from phone on cellular (3:45 PM):** `/snap 2` → MQTT snap → fake cam POSTed a `snap` frame within the same second → photo back on phone; whole command incl. Telegram upload ≈ 2.5 s. `/testalert` push delivered in ≈ 1.6 s. Allowlist confirmed: messages from an unlisted ID were ignored and logged.
+
+## [firmware] 2026-12-05 (Sat) ~15:30 — ✅ M1: real camera end-to-end
 
 - Cam 2 → home Wi-Fi (2.4 GHz) → Flask server on the Windows dev laptop (192.168.1.201:8000).
 - **mDNS worked against Windows** (`Pyotr-Laptop.local` resolved), so the IP fallback wasn't needed.
@@ -40,7 +89,58 @@ non-JPEG body correctly rejected with 400.
 - Windows treats home Wi-Fi as a *Public* network → inbound port 8000 needed a firewall allow.
 - Tooling note: `arduino-cli monitor` printed nothing when piped; reading COM7 with pyserial (DTR/RTS low) works.
 
-## 2026-12-05 (Sat) ~16:10 — M4: on-device change detection + MQTT (cam 2)
+## [both] Merge firmware (main) + server (server-dev) — Dec 5, 2026, ~4 PM
+
+- Both partners had independently scaffolded `server/` + `tools/fake_cam.py` at M0 (firmware side needed a stub server to test M1).
+  On merge we kept the server-dev server (already at M3: YOLO worker, dashboard, Telegram bot) and the firmware from main.
+- `tools/fake_cam.py` merged: firmware side's `--mode change` (same IDLE→MOTION→SETTLING state machine as M4 firmware)
+  + server side's MQTT `snap` handling, 10 s status heartbeat and `--test-pattern`. Accepts both `--cam` and `--cam-id`.
+- Protocol check: firmware already posts to port **8000** with exactly the §5 headers → compatible with no changes.
+- Combined `.gitignore` (adds `firmware/cam_node/config.h`, WAL files), `requirements.txt`, `.env.example` (+ rules timings).
+
+## [server] M5 — Zones, clean baselines, LLM item diff (Dec 5, 2026, ~4 PM)
+
+**What:** Zones editor (`/zones`: drag a rectangle on a camera's latest frame, name it, tick take-with items; edit/delete/recalibrate), and the item-tracking pipeline in `server/zones.py`. Vision LLM (`server/llm.py`) tells us which personal items were added/removed. Events (`item_added`/`item_removed`) are stored in SQLite and published on MQTT `home/events`. Live view labels each zone with what's in it.
+
+**How a settled frame flows:** YOLO worker → zones worker. Per zone:
+1. Person box overlaps zone → **occluded**, skip; baseline frozen.
+2. No baseline yet → this clean frame becomes the baseline; LLM takes a first inventory.
+3. Pixel diff of zone crop vs **clean baseline** (64×64 gray, blur, *mean-brightness subtracted*, |Δ| > 25 on > 3% of pixels).
+   - Unchanged → baseline refreshed (follows slow lighting drift). No LLM call.
+   - Changed → LLM gets BEFORE + AFTER crops → events, new zone state, new baseline. If the LLM call fails nothing is updated, so the next settled frame retries against the same clean baseline.
+
+**Decisions:**
+- **Zones run on their own worker thread**, separate from YOLO: LLM calls take 2.5–6 s and must not delay person detection on the frames behind them. One worker → zone updates stay in frame order.
+- **LLM only on change** (pixel diff gate): measured ~1¢ per comparison (≈1.0–1.4k input tokens, 26–160 output). An unchanged settled frame costs nothing.
+- **Model:** `claude-opus-5-5` at low effort (simple visual comparison → fast/cheap), configurable via `LLM_MODEL` / `LLM_EFFORT` in `.env`. **Structured outputs** with an `enum` of our item vocabulary → the API guarantees valid JSON and no invented item names. Server-side refusal fallback enabled (Anthropic's default recommendation for this model).
+- **Brightness normalization** in the diff so lamps / auto-exposure don't trigger LLM calls.
+- `DB_PATH` configurable in `.env` (lets us run a throwaway test server with a scratch DB).
+
+**Tests:**
+- Scripted scenario through the real `/api/frame` + YOLO + zones worker (LLM mocked to count calls): first frame → inventory; same scene → no call; **25% brighter → diff 0.000, no call**; `during` frame ignored; **person over zone → occluded, baseline frozen**; item placed → 1 call → `item_added keys`; unchanged → no call; item removed → 1 call → `item_removed keys`.
+- Real Claude, real browser: drew a "desk" zone in the editor, posted a desk frame then one with a phone in it → diff 0.070 → `item_added phone @ desk` in 2.5 s; YOLO independently boxed "cell phone 0.62".
+
+## [server] ✅ M6 — Rules: departure, forgotten items, away mode, intrusion, cooldowns (Dec 5, 2026, ~4:15 PM)
+
+**What:** `server/rules.py`, wired into the YOLO pipeline (every frame), the zones worker (item removals), Telegram (`/away`, `/home`, `/status`) and the dashboard (presence pill + "Set away / I'm home" button, `POST /api/away`).
+
+**Departure is NOT "no person for 20 s".** Cameras only send frames when something moves, so someone sitting still produces *no frames*, and a plain timer would call that a departure. Instead we keep each camera's **latest view** (did its last processed frame contain a person?). The house is empty only when **every online camera's latest view is person-free**, and departure fires once that has held for `DEPARTURE_SECONDS` (20). Sitting still → your latest view still shows you → no departure. Cameras that stop sending heartbeats (offline) are ignored rather than trusted forever. With no camera online we never guess a departure.
+
+State machine: `(empty) → PRESENT` (person seen) `→ CLEARING` (all views clear) `→ AWAY` (20 s), `CLEARING → PRESENT` if anyone reappears, `AWAY → /home` re-arms.
+
+**On departure:** log `departure`, enable away mode, then **wait for the pipeline + zones workers to go idle** (the LLM may still be diffing the frame you left in) and for no camera to be mid-motion, max 30 s, then for each zone whose latest state contains a take-with item → `forgotten_item` events + **one** Telegram alert per zone with the zone crop ("📸 You left your phone on the desk!").
+
+**While away:** person (YOLO conf ≥ 0.5) → `intrusion` alert with the annotated frame; tracked item removed → alert; laptop unplugged / battery ≤ 20% (psutil, the virtual sensor) → alert. After a *manual* `/away` these are armed only after a 30 s grace period (`MANUAL_AWAY_GRACE_S`), so the camera seeing you walk out isn't an "intruder". Auto-departure needs no grace, since every camera was already empty for 20 s.
+
+**Cooldowns:** same (type, zone/camera, item) at most once per 5 min (`ALERT_COOLDOWN_SECONDS`). Every alert records departure→delivered latency (`alert_latency_ms`). One alert can cover several events (`notify` marks a list of event ids `notified=1`).
+
+**Works with today's firmware:** the M1 sketch posts a `snap` every 2 s. Rules use every processed frame, so presence/departure/intrusion already work. Item tracking still needs M4's `settled` frames.
+
+**Tests:**
+- Scripted harness (temp DB, departure 2 s, Telegram mocked): **45/45 checks pass**: no departure before anyone seen; sitting still → none; cam2 empty but cam3 still sees you → none; cam3 goes offline → departure in 2.0–2.5 s; forgotten phone (take-with) alerted, book (not take-with) not; low-confidence person → no intrusion; intrusion cooldown per camera; removal from a pre-departure frame ignored; `/home` re-arms; all cams offline → no departure; **departure waits while a zone diff is still running, then alerts**; forgotten-item cooldown; manual-away grace; unplugged / low battery; list event ids marked notified; `/api/away` + `/api/live`.
+- **Live, real server + real YOLO + real Claude + real Telegram to a phone:** desk zone (take-with keys/wallet/phone) → Claude inventory `["phone"]` → person frame (present) → empty desk → **departure after 20.9 s** of empty frames → "📸 You left your phone on the desk!" **delivered 1.16 s after departure** → person frame while away → intrusion alert (conf 0.84) delivered in 2.2 s → dashboard "I'm home" button toggles back.
+
+## [firmware] 2026-12-05 (Sat) ~16:10 — ✅ M4: on-device change detection + MQTT (cam 2)
 
 **Did**
 - Firmware: each VGA JPEG is decoded at 1/8 scale (`jpg2rgb565_bounded`, JPG_SCALE_8X) → 80×60 gray → 3×3 box blur →
@@ -49,8 +149,8 @@ non-JPEG body correctly rejected with 400.
   so the server always has a baseline.
 - MQTT (PubSubClient): retained status every 10 s with Last Will `{"online":false}`; commands `snap`, `recalibrate`,
   `threshold`, `pixel_delta`, `settle_ms`, `mask`, `reboot`. Tunables + mask persist in NVS.
-- Server: `mqtt_bridge.py` (status → `cameras` table + `camN_sent_ratio` metric; `send_cmd`, `publish_event`,
-  `wait_for_frame` for the bot's `/snap`), `POST /api/cam/<id>/cmd`, dashboard shows state, sent/captured %, Snap/Recalibrate.
+- (A firmware-side `mqtt_bridge.py` + dashboard buttons were written for testing; on merge with M6 we kept the server
+  partner's versions, which already covered the same protocol.)
 
 **Verified**: static scene → 2 frames sent out of 166 captured in 30 s (98.8% saved). MQTT `snap` → frame at server
 in < 2 s, both via `mosquitto_pub` and the dashboard button.

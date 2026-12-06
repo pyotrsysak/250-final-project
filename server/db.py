@@ -1,52 +1,69 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
-"""Tiny SQLite helper. One short-lived connection per call keeps it thread-safe
-(Flask, MQTT and the Telegram bot all touch the DB from different threads)."""
-import json
-import os
+
 import sqlite3
+import os
 import time
-from contextlib import contextmanager
+from dotenv import load_dotenv
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-DATA_DIR = os.path.join(ROOT, os.getenv("DATA_DIR", "data"))
-DB_PATH = os.path.join(ROOT, os.getenv("DB_PATH", "data/home.db"))
+load_dotenv()
 
-
-@contextmanager
-def conn():
-    c = sqlite3.connect(DB_PATH, timeout=10)
-    c.row_factory = sqlite3.Row
-    try:
-        yield c
-        c.commit()
-    finally:
-        c.close()
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+# Relative paths are from the project root; override with DB_PATH in .env (e.g. a scratch DB for testing)
+DB_PATH = os.path.join(ROOT, os.getenv('DB_PATH', 'home_monitor.db'))
+SCHEMA_PATH = os.path.join(os.path.dirname(__file__), 'schema.sql')
 
 
-def init():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    with open(os.path.join(HERE, "schema.sql")) as f, conn() as c:
-        c.execute("PRAGMA journal_mode=WAL")  # readers don't block the writer
-        c.executescript(f.read())
+def get_db():
+    """Return a new SQLite connection with row factory.
+
+    One connection per call (Flask threads + worker threads each get their own).
+    WAL mode lets the dashboard read while the YOLO worker writes.
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
 
 
-def query(sql, args=()):
-    with conn() as c:
-        return [dict(r) for r in c.execute(sql, args).fetchall()]
+def init_db():
+    """Initialize the database from schema.sql (idempotent)."""
+    conn = get_db()
+    with open(SCHEMA_PATH, 'r') as f:
+        conn.executescript(f.read())
+    _migrate(conn)
+    conn.close()
+    print(f"[db] Initialized database at {os.path.abspath(DB_PATH)}")
 
 
-def execute(sql, args=()):
-    with conn() as c:
-        return c.execute(sql, args).lastrowid
+# Columns added after M0. CREATE TABLE IF NOT EXISTS won't add them to an old DB, so do it here.
+_ADDED_COLUMNS = [
+    ("cameras", "captured", "INTEGER DEFAULT 0"),
+    ("cameras", "sent", "INTEGER DEFAULT 0"),
+    ("cameras", "uptime", "INTEGER"),
+    ("cameras", "heap", "INTEGER"),
+]
 
 
-def add_metric(name, value, ts=None):
-    execute("INSERT INTO metrics(ts,name,value) VALUES (?,?,?)", (ts or time.time(), name, value))
+def _migrate(conn):
+    for table, col, decl in _ADDED_COLUMNS:
+        existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if col not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+    conn.commit()
 
 
-def add_event(type_, zone_id=None, item=None, frame_id=None, details=None, ts=None):
-    return execute(
-        "INSERT INTO events(ts,type,zone_id,item,frame_id,details) VALUES (?,?,?,?,?,?)",
-        (ts or time.time(), type_, zone_id, item, frame_id, json.dumps(details or {})),
-    )
+def record_metric(name, value, ts=None, db=None):
+    """Append one metric sample, e.g. record_metric('yolo_ms', 42.0)."""
+    own = db is None
+    if own:
+        db = get_db()
+    db.execute("INSERT INTO metrics (ts, name, value) VALUES (?, ?, ?)",
+               (ts or time.time(), name, float(value)))
+    if own:
+        db.commit()
+        db.close()
+
+
+if __name__ == '__main__':
+    init_db()

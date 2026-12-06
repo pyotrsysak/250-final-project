@@ -1,0 +1,216 @@
+<!-- Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team. -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Zones — Did I Forget It?</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <style>
+        .layout { display: grid; grid-template-columns: minmax(0, 3fr) minmax(300px, 2fr); gap: 20px; align-items: start; }
+        @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+        .tabs { display: flex; gap: 8px; margin-bottom: 10px; align-items: center; flex-wrap: wrap; }
+        .tab { background: #16213e; border: 1px solid #0f3460; color: #ccc; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+        .tab.active { background: #e94560; border-color: #e94560; color: #fff; }
+        .hint { color: #888; font-size: 13px; margin-left: auto; }
+        .stage { position: relative; background: #0a0a1a; border: 1px solid #0f3460; border-radius: 8px; overflow: hidden; user-select: none; touch-action: none; cursor: crosshair; min-height: 200px; }
+        .stage img { display: block; width: 100%; height: auto; pointer-events: none; }
+        .stage .empty-stage { color: #666; padding: 80px 20px; text-align: center; }
+        .zbox { position: absolute; border: 2px dashed #ffd43b; pointer-events: none; }
+        .zbox.sel { border-style: solid; border-width: 3px; background: rgba(255, 212, 59, .08); }
+        .zbox .lbl { position: absolute; top: 0; left: 0; background: #ffd43b; color: #000; font-size: 12px; font-weight: 600; padding: 1px 5px; white-space: nowrap; }
+        .draft { position: absolute; border: 2px dashed #69db7c; background: rgba(105, 219, 124, .12); pointer-events: none; }
+        .panel { background: #16213e; border: 1px solid #0f3460; border-radius: 8px; padding: 14px; margin-bottom: 14px; }
+        .panel h3 { color: #e94560; font-size: 15px; margin-bottom: 10px; }
+        .panel input[type=text] { width: 100%; padding: 7px 9px; background: #0a0a1a; border: 1px solid #0f3460; color: #eee; border-radius: 5px; font-size: 14px; margin-bottom: 10px; }
+        .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+        .chip { font-size: 12px; padding: 3px 9px; border-radius: 12px; border: 1px solid #0f3460; color: #9ab; cursor: pointer; background: #0a0a1a; }
+        .chip.on { background: #2d6a4f; border-color: #2d6a4f; color: #d8f3dc; }
+        button.act { background: #e94560; color: #fff; border: 0; padding: 7px 14px; border-radius: 5px; cursor: pointer; font-size: 13px; }
+        button.ghost { background: transparent; color: #9ab; border: 1px solid #0f3460; padding: 6px 12px; border-radius: 5px; cursor: pointer; font-size: 13px; }
+        button.danger { color: #ff8787; border-color: #6a2d2d; }
+        .zone-card { border-top: 1px solid #0f3460; padding: 12px 0; }
+        .zone-card:first-of-type { border-top: 0; padding-top: 0; }
+        .zone-card .title { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; cursor: pointer; }
+        .zone-card .title b { font-size: 15px; }
+        .sees { font-size: 13px; color: #bbb; margin-bottom: 8px; }
+        .sees .item { color: #ffd43b; }
+        .muted { color: #666; font-size: 12px; }
+        .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+        .msg { font-size: 13px; color: #ff8787; margin-top: 6px; min-height: 1em; }
+    </style>
+</head>
+<body>
+    <h1>Did I Forget It?</h1>
+    <p class="subtitle">Zones — draw the areas to watch and mark what you must take with you</p>
+    <nav>
+        <a href="/">Live</a>
+        <a href="/zones" class="active">Zones</a>
+        <a href="/events">Events</a>
+        <a href="/metrics">Metrics</a>
+    </nav>
+
+    <div class="layout">
+        <div>
+            <div class="tabs" id="tabs"></div>
+            <div class="stage" id="stage"><div class="empty-stage">Loading…</div></div>
+            <p class="muted" style="margin-top:8px" id="frameinfo"></p>
+        </div>
+
+        <div>
+            <div class="panel" id="newpanel" style="display:none">
+                <h3>New zone</h3>
+                <input type="text" id="newname" placeholder="Name, e.g. desk, door tray, nightstand" maxlength="40">
+                <div class="muted" style="margin-bottom:6px">Take-with items (alert if left here when you leave):</div>
+                <div class="chips" id="newitems"></div>
+                <div class="row">
+                    <button class="act" id="savebtn">Save zone</button>
+                    <button class="ghost" id="cancelbtn">Cancel</button>
+                </div>
+                <div class="msg" id="newmsg"></div>
+            </div>
+
+            <div class="panel">
+                <div class="row" style="justify-content:space-between; margin-bottom:10px">
+                    <h3 style="margin:0">Zones on <span id="camname"></span></h3>
+                    <button class="ghost" id="recalall" title="Forget all baselines; next clean settled frames become the new reference">Recalibrate all</button>
+                </div>
+                <div id="zonelist"><p class="empty">No zones yet — drag a rectangle on the image.</p></div>
+            </div>
+        </div>
+    </div>
+
+<script>
+const DEFAULT_TAKE_WITH = ['keys', 'wallet', 'airpods case', 'charger'];
+const S = { cam: 2, preset: 0, frame: null, zones: [], vocab: [], draft: null, drag: null, selected: null, newItems: new Set(DEFAULT_TAKE_WITH) };
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const ago = ts => { if (!ts) return ''; const s = Math.round(Date.now() / 1000 - ts); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`; };
+const api = async (url, method = 'GET', body) => {
+    const r = await fetch(url, { method, headers: body ? {'Content-Type': 'application/json'} : {}, body: body ? JSON.stringify(body) : undefined });
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(data?.error || r.statusText);
+    return data;
+};
+
+function renderTabs() {
+    $('tabs').innerHTML = [1, 2, 3].map(c => `<button class="tab ${c === S.cam ? 'active' : ''}" data-cam="${c}">cam${c}</button>`).join('')
+        + (S.cam === 1 ? `<label class="muted" style="margin-left:8px">patrol preset <input type="number" id="preset" min="0" max="9" value="${S.preset}" style="width:50px"></label>` : '')
+        + `<span class="hint">Drag on the image to draw a zone</span>`;
+    document.querySelectorAll('.tab').forEach(b => b.onclick = () => { S.cam = +b.dataset.cam; S.preset = 0; S.selected = null; cancelDraft(); load(); });
+    if ($('preset')) $('preset').onchange = e => { S.preset = +e.target.value; load(); };
+    $('camname').textContent = `cam${S.cam}` + (S.cam === 1 ? ` · preset ${S.preset}` : '');
+}
+
+function renderStage() {
+    const st = $('stage');
+    if (!S.frame) { st.innerHTML = `<div class="empty-stage">No frames from cam${S.cam} yet. Start the camera (or tools/fake_cam.py --cam ${S.cam}).</div>`; return; }
+    const box = (z, cls, label) => `<div class="${cls}" style="left:${z.x * 100}%;top:${z.y * 100}%;width:${z.w * 100}%;height:${z.h * 100}%">${label ? `<span class="lbl">${esc(label)}</span>` : ''}</div>`;
+    st.innerHTML = `<img src="${S.frame.url}" alt="cam${S.cam}">`
+        + S.zones.map(z => box(z, 'zbox' + (z.id === S.selected ? ' sel' : ''), z.name)).join('')
+        + (S.draft ? box(S.draft, 'draft') : '');
+    $('frameinfo').textContent = `Background: ${S.frame.kind} frame #${S.frame.id}, ${ago(S.frame.ts)}`;
+}
+
+function renderZones() {
+    const list = $('zonelist');
+    if (!S.zones.length) { list.innerHTML = '<p class="empty">No zones yet — drag a rectangle on the image.</p>'; return; }
+    list.innerHTML = S.zones.map(z => `
+        <div class="zone-card" data-id="${z.id}">
+            <div class="title" data-sel="${z.id}"><b>${esc(z.name)}</b><span class="muted">#${z.id}</span></div>
+            <div class="sees">${z.items === null
+                ? (z.baseline_frame_id ? 'Baseline set — inventory pending…' : '<span class="muted">Waiting for a <b>settled</b> frame with nobody in the zone to set the baseline…</span>')
+                : `Sees: ${z.items.length ? z.items.map(i => `<span class="item">${esc(i)}</span>`).join(', ') : 'nothing on the list'} <span class="muted">(${ago(z.state_ts)})</span>`}</div>
+            <div class="muted" style="margin-bottom:5px">Take with you:</div>
+            <div class="chips">${S.vocab.map(v => `<span class="chip ${z.take_with_items.includes(v) ? 'on' : ''}" data-zone="${z.id}" data-item="${esc(v)}">${esc(v)}</span>`).join('')}</div>
+            <div class="row">
+                <button class="ghost" data-recal="${z.id}">Recalibrate</button>
+                <button class="ghost danger" data-del="${z.id}">Delete</button>
+            </div>
+        </div>`).join('');
+
+    list.querySelectorAll('[data-sel]').forEach(el => el.onclick = () => { S.selected = S.selected === +el.dataset.sel ? null : +el.dataset.sel; renderStage(); });
+    list.querySelectorAll('.chip[data-zone]').forEach(el => el.onclick = async () => {
+        const z = S.zones.find(z => z.id === +el.dataset.zone);
+        const items = new Set(z.take_with_items);
+        items.has(el.dataset.item) ? items.delete(el.dataset.item) : items.add(el.dataset.item);
+        await api(`/api/zones/${z.id}`, 'PUT', { take_with_items: [...items] });
+        loadZones();
+    });
+    list.querySelectorAll('[data-recal]').forEach(el => el.onclick = async () => { await api('/api/recalibrate', 'POST', { zone_id: +el.dataset.recal }); loadZones(); });
+    list.querySelectorAll('[data-del]').forEach(el => el.onclick = async () => {
+        const z = S.zones.find(z => z.id === +el.dataset.del);
+        if (!confirm(`Delete zone "${z.name}"? Its history stays in the events log.`)) return;
+        await api(`/api/zones/${z.id}`, 'DELETE');
+        loadZones();
+    });
+}
+
+function renderNewItems() {
+    $('newitems').innerHTML = S.vocab.map(v => `<span class="chip ${S.newItems.has(v) ? 'on' : ''}" data-new="${esc(v)}">${esc(v)}</span>`).join('');
+    document.querySelectorAll('[data-new]').forEach(el => el.onclick = () => {
+        S.newItems.has(el.dataset.new) ? S.newItems.delete(el.dataset.new) : S.newItems.add(el.dataset.new);
+        renderNewItems();
+    });
+}
+
+// --- drawing (normalized 0-1 coords relative to the image)
+function pos(e) {
+    const r = $('stage').querySelector('img')?.getBoundingClientRect();
+    if (!r) return null;
+    return { x: Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1), y: Math.min(Math.max((e.clientY - r.top) / r.height, 0), 1) };
+}
+function rectFrom(a, b) { return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) }; }
+$('stage').addEventListener('pointerdown', e => { const p = pos(e); if (!p) return; S.drag = p; S.draft = { ...p, w: 0, h: 0 }; $('stage').setPointerCapture(e.pointerId); renderStage(); });
+$('stage').addEventListener('pointermove', e => { if (!S.drag) return; const p = pos(e); if (p) { S.draft = rectFrom(S.drag, p); renderStage(); } });
+$('stage').addEventListener('pointerup', e => {
+    if (!S.drag) return;
+    S.drag = null;
+    if (!S.draft || S.draft.w < 0.03 || S.draft.h < 0.03) { cancelDraft(); return; }
+    $('newpanel').style.display = '';
+    $('newmsg').textContent = '';
+    $('newname').focus();
+    renderStage();
+});
+function cancelDraft() { S.draft = null; S.drag = null; $('newpanel').style.display = 'none'; renderStage(); }
+$('cancelbtn').onclick = cancelDraft;
+$('newname').addEventListener('keydown', e => { if (e.key === 'Enter') $('savebtn').click(); if (e.key === 'Escape') cancelDraft(); });
+$('savebtn').onclick = async () => {
+    const name = $('newname').value.trim();
+    if (!name) { $('newmsg').textContent = 'Give the zone a name.'; return; }
+    try {
+        await api('/api/zones', 'POST', { cam_id: S.cam, preset: S.preset, name, ...S.draft, take_with_items: [...S.newItems] });
+        $('newname').value = '';
+        cancelDraft();
+        loadZones();
+    } catch (err) { $('newmsg').textContent = err.message; }
+};
+$('recalall').onclick = async () => {
+    if (!confirm('Forget every zone baseline? The next clean settled frame from each camera becomes the new reference.')) return;
+    const r = await api('/api/recalibrate', 'POST', {});
+    loadZones();
+};
+
+// --- data
+async function loadFrame() {
+    if (S.drag || S.draft) return;                    // don't swap the image mid-drawing
+    const f = await api(`/api/latest_frame?cam_id=${S.cam}&preset=${S.preset}`);
+    if ((f?.id ?? null) !== (S.frame?.id ?? null)) { S.frame = f; renderStage(); }
+}
+async function loadZones() {
+    S.zones = (await api(`/api/zones?cam_id=${S.cam}`)).filter(z => z.preset === S.preset);
+    renderZones();
+    if (!S.drag && !S.draft) renderStage();
+}
+async function load() { renderTabs(); S.frame = null; await loadFrame(); await loadZones(); }
+
+(async () => {
+    S.vocab = await api('/api/vocab');
+    renderNewItems();
+    await load();
+    setInterval(loadFrame, 3000);
+    setInterval(loadZones, 3000);
+})();
+</script>
+</body>
+</html>

@@ -1,136 +1,421 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
-"""Flask server: receives JPEG frames from camera nodes (POST /api/frame) and serves the dashboard.
 
-M0 stub: saves frames to disk + SQLite, shows latest frame per camera. YOLO (M2), zones (M5),
-rules (M6) hook in at `on_frame()`.
-"""
+"""Flask server — receives frames from cameras, runs detection, serves dashboard."""
+
+import os
+import sys
+import time
 import json
 import logging
-import os
-import time
+from pathlib import Path
 
+from flask import Flask, request, jsonify, render_template, send_from_directory
 from dotenv import load_dotenv
 
-load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+# Add project root to path so we can import server modules
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from flask import Flask, abort, jsonify, render_template, request, send_file  # noqa: E402
+load_dotenv()
 
-import db  # noqa: E402
-import mqtt_bridge  # noqa: E402
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s %(levelname)s %(message)s',
+    datefmt='%H:%M:%S',
+)
+log = logging.getLogger(__name__)
+# httpx (used by python-telegram-bot) logs every request URL at INFO, and Telegram URLs contain
+# the bot token. Keep it at WARNING so the token never lands in logs (also stops getUpdates spam).
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("app")
+# --- Config ---
+HOST = os.getenv('SERVER_HOST', '0.0.0.0')
+PORT = int(os.getenv('SERVER_PORT', 8000))  # not 5000: macOS AirPlay Receiver owns it
+FRAMES_DIR = os.path.join(os.path.dirname(__file__), '..', os.getenv('FRAMES_DIR', 'frames'))
 
 app = Flask(__name__)
-FRAMES_DIR = os.path.join(db.DATA_DIR, "frames")
-VALID_KINDS = {"start", "during", "settled", "snap", "patrol"}
+
+# Ensure frames directory exists
+Path(FRAMES_DIR).mkdir(parents=True, exist_ok=True)
 
 
-def _int_header(name, default=None):
-    v = request.headers.get(name)
+# --- Init DB on startup ---
+def _init():
+    from server.db import init_db
+    init_db()
+
+    # Start the YOLO worker (loads + warms up the model in its own thread)
+    from server import pipeline, zones
+    pipeline.start()
+    zones.start()   # zone diff + LLM worker (fed by the pipeline)
+    from server import rules
+    rules.start()   # departure / away-mode tick loop (1 s)
+
+    # Start MQTT (non-blocking, tolerates missing broker)
+    from server.mqtt_bridge import start_mqtt
+    start_mqtt()
+
+    # Start battery publisher
+    from server.mqtt_bridge import publish
+    from server.battery import start_battery_publisher
+    start_battery_publisher(publish)
+
+    # Push-alert sender (notify.py) + Telegram bot (non-blocking, tolerate missing token)
+    from server import notify
+    notify.start()
+    from server.bot import start_bot
+    start_bot()
+
+
+# ============================================================
+# API: receive frames from cameras
+# ============================================================
+@app.route('/api/frame', methods=['POST'])
+def receive_frame():
+    """Receive a JPEG frame from a camera node.
+
+    Headers:
+        X-Cam-Id: 1|2|3
+        X-Kind: start|during|settled|snap|patrol
+        X-Preset: preset index (cam 1 patrol, else 0)
+        X-Seq: monotonic frame counter
+        X-Captured: total frames captured on device
+        X-Sent: total frames sent from device
+    Body: raw JPEG bytes
+    """
     try:
-        return int(v) if v not in (None, "") else default
+        cam_id = int(request.headers.get('X-Cam-Id', ''))
+        preset = int(request.headers.get('X-Preset', '0') or 0)
+        seq = int(request.headers.get('X-Seq', '0') or 0)
+        captured = int(request.headers.get('X-Captured', '0') or 0)
+        sent = int(request.headers.get('X-Sent', '0') or 0)
     except ValueError:
-        return default
+        return jsonify({"error": "bad X-Cam-Id / X-Preset / X-Seq / X-Captured / X-Sent header"}), 400
+    kind = request.headers.get('X-Kind', 'unknown')
 
+    jpeg_data = request.get_data()
+    if not jpeg_data or jpeg_data[:2] != b'\xff\xd8':
+        return jsonify({"error": "body is not a JPEG"}), 400
 
-@app.post("/api/frame")
-def api_frame():
-    """Protocol (CLAUDE.md §5): raw JPEG body + X-Cam-Id, X-Kind, X-Preset, X-Seq, X-Captured, X-Sent."""
-    cam_id = _int_header("X-Cam-Id")
-    kind = request.headers.get("X-Kind", "snap")
-    body = request.get_data()
-    if cam_id is None or not body:
-        abort(400, "need X-Cam-Id header and JPEG body")
-    if body[:2] != b"\xff\xd8":
-        abort(400, "body is not a JPEG")
-    if kind not in VALID_KINDS:
-        log.warning("cam %s sent unknown kind %r", cam_id, kind)
+    # Save frame to disk (ms timestamp so a restarted camera's seq can't collide)
+    ts = time.time()
+    filename = f"cam{cam_id}_{int(ts * 1000)}_{seq}.jpg"
+    filepath = os.path.join(FRAMES_DIR, filename)
+    with open(filepath, 'wb') as f:
+        f.write(jpeg_data)
 
-    preset = _int_header("X-Preset")
-    seq = _int_header("X-Seq")
-    captured = _int_header("X-Captured")
-    sent = _int_header("X-Sent")
-    now = time.time()
-
-    cam_dir = os.path.join(FRAMES_DIR, f"cam{cam_id}")
-    os.makedirs(cam_dir, exist_ok=True)
-    fname = f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}_{int(now * 1000) % 1000:03d}_{kind}_{seq}.jpg"
-    path = os.path.join(cam_dir, fname)
-    with open(path, "wb") as f:
-        f.write(body)
-
-    frame_id = db.execute(
-        "INSERT INTO frames(cam_id,preset,ts,kind,seq,captured,sent,path) VALUES (?,?,?,?,?,?,?,?)",
-        (cam_id, preset, now, kind, seq, captured, sent, os.path.relpath(path, db.ROOT)),
+    from server.db import get_db
+    db = get_db()
+    cur = db.execute(
+        "INSERT INTO frames (cam_id, preset, ts, kind, path) VALUES (?, ?, ?, ?, ?)",
+        (cam_id, preset, ts, kind, filepath)
     )
+    frame_id = cur.lastrowid
+    # captured/sent counters from the device → bandwidth-saved metric
     db.execute(
-        "INSERT INTO cameras(id,name,last_seen) VALUES (?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen",
-        (cam_id, f"cam{cam_id}", now),
+        "UPDATE cameras SET last_seen=?, captured=?, sent=? WHERE id=?",
+        (ts, captured, sent, cam_id)
     )
-    log.info("frame #%d cam=%s preset=%s kind=%s seq=%s %dB captured=%s sent=%s",
-             frame_id, cam_id, preset, kind, seq, len(body), captured, sent)
+    db.commit()
+    db.close()
 
-    on_frame(frame_id, cam_id, preset, kind, path)
-    return jsonify(ok=True, frame_id=frame_id)
+    log.info(f"[frame] cam={cam_id} kind={kind} preset={preset} seq={seq} "
+             f"{len(jpeg_data) // 1024}KB → {filename} (frame_id={frame_id})")
 
+    # YOLO / zones / rules happen in the background worker (server/pipeline.py)
+    from server import pipeline
+    pipeline.submit({"id": frame_id, "cam_id": cam_id, "preset": preset,
+                     "kind": kind, "path": filepath, "ts": ts})
 
-def on_frame(frame_id, cam_id, preset, kind, path):
-    """Processing pipeline hook. M2: YOLO. M5: zones/baselines/LLM. M6: rules."""
-    pass
-
-
-@app.post("/api/cam/<int:cam_id>/cmd")
-def api_cam_cmd(cam_id):
-    """Dashboard control -> MQTT, e.g. {"snap":true}, {"recalibrate":true}, {"threshold":0.05}."""
-    payload = request.get_json(force=True, silent=True)
-    if not isinstance(payload, dict):
-        abort(400, "JSON object body required")
-    mqtt_bridge.send_cmd(cam_id, payload)
-    return jsonify(ok=True)
+    return jsonify({"ok": True, "frame_id": frame_id, "filename": filename}), 200
 
 
-@app.get("/api/cameras")
-def api_cameras():
-    cams = db.query("SELECT * FROM cameras ORDER BY id")
+# ============================================================
+# Dashboard routes
+# ============================================================
+@app.route('/')
+def dashboard():
+    """Live view. The page itself is static; JS polls /api/live every second."""
+    return render_template('index.html', page='live', events=[])
+
+
+@app.route('/zones')
+def zones_page():
+    """Zones editor: draw zones on the latest frame, pick take-with items, recalibrate."""
+    return render_template('zones.html', page='zones')
+
+
+@app.route('/events')
+def events_page():
+    from server.db import get_db
+    db = get_db()
+    events = db.execute("SELECT * FROM events ORDER BY ts DESC LIMIT 100").fetchall()
+    db.close()
+    return render_template('index.html', cameras=[], events=[dict(e) for e in events], page='events')
+
+
+@app.route('/metrics')
+def metrics_page():
+    return render_template('index.html', cameras=[], events=[], page='metrics')
+
+
+# Serve frame images
+@app.route('/frames/<path:filename>')
+def serve_frame(filename):
+    return send_from_directory(FRAMES_DIR, filename)
+
+
+# ============================================================
+# API: zone management (dashboard zones editor)
+# ============================================================
+def _zone_payload(data, partial=False):
+    """Validate/clean zone JSON from the editor. Coords are normalized 0-1."""
+    out = {}
+    if 'name' in data or not partial:
+        name = str(data.get('name', '')).strip()
+        if not name:
+            raise ValueError("zone needs a name")
+        out['name'] = name[:40]
+    if any(k in data for k in ('x', 'y', 'w', 'h')) or not partial:
+        x, y, w, h = (float(data[k]) for k in ('x', 'y', 'w', 'h'))
+        x, y = min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)
+        w, h = min(max(w, 0.0), 1.0 - x), min(max(h, 0.0), 1.0 - y)
+        if w < 0.02 or h < 0.02:
+            raise ValueError("zone too small")
+        out.update(x=x, y=y, w=w, h=h)
+    if 'take_with_items' in data or not partial:
+        from server.llm import ITEM_VOCABULARY
+        items = [i for i in data.get('take_with_items', []) if i in ITEM_VOCABULARY]
+        out['take_with_items'] = json.dumps(items)
+    return out
+
+
+@app.route('/api/vocab', methods=['GET'])
+def get_vocab():
+    from server.llm import ITEM_VOCABULARY
+    return jsonify(ITEM_VOCABULARY)
+
+
+@app.route('/api/zones', methods=['GET'])
+def get_zones():
+    """Zones (optionally for one camera) with their latest state and baseline info."""
+    cam_id = request.args.get('cam_id', type=int)
+    from server.db import get_db
+    db = get_db()
+    rows = db.execute("SELECT * FROM zones" + (" WHERE cam_id=?" if cam_id else "") + " ORDER BY id",
+                      (cam_id,) if cam_id else ()).fetchall()
+    out = []
+    for r in rows:
+        z = dict(r)
+        z['take_with_items'] = json.loads(z['take_with_items'] or '[]')
+        st = db.execute("SELECT items, ts FROM zone_states WHERE zone_id=? ORDER BY ts DESC LIMIT 1",
+                        (z['id'],)).fetchone()
+        z['items'] = json.loads(st['items']) if st else None
+        z['state_ts'] = st['ts'] if st else None
+        b = db.execute("SELECT frame_id, ts FROM baselines WHERE zone_id=?", (z['id'],)).fetchone()
+        z['baseline_frame_id'] = b['frame_id'] if b else None
+        out.append(z)
+    db.close()
+    return jsonify(out)
+
+
+@app.route('/api/zones', methods=['POST'])
+def create_zone():
+    data = request.get_json(force=True)
+    try:
+        cam_id = int(data['cam_id'])
+        z = _zone_payload(data)
+    except (KeyError, ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
+    from server.db import get_db
+    db = get_db()
+    cur = db.execute(
+        "INSERT INTO zones (cam_id, preset, name, x, y, w, h, take_with_items) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (cam_id, int(data.get('preset', 0)), z['name'], z['x'], z['y'], z['w'], z['h'], z['take_with_items']))
+    db.commit()
+    zone_id = cur.lastrowid
+    db.close()
+    log.info(f"[zones] Created zone {zone_id} '{z['name']}' on cam {cam_id}: {z}")
+    return jsonify({"ok": True, "zone_id": zone_id}), 201
+
+
+@app.route('/api/zones/<int:zone_id>', methods=['PUT'])
+def update_zone(zone_id):
+    data = request.get_json(force=True)
+    try:
+        z = _zone_payload(data, partial=True)
+    except (KeyError, ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
+    if not z:
+        return jsonify({"error": "nothing to update"}), 400
+    from server.db import get_db
+    from server import zones
+    db = get_db()
+    db.execute(f"UPDATE zones SET {', '.join(k + '=?' for k in z)} WHERE id=?", (*z.values(), zone_id))
+    db.commit()
+    db.close()
+    if 'x' in z:
+        zones.recalibrate(zone_id)   # moved/resized → old baseline crop no longer matches
+    return jsonify({"ok": True})
+
+
+@app.route('/api/zones/<int:zone_id>', methods=['DELETE'])
+def delete_zone(zone_id):
+    from server.db import get_db
+    db = get_db()
+    db.execute("DELETE FROM baselines WHERE zone_id=?", (zone_id,))
+    db.execute("DELETE FROM zone_states WHERE zone_id=?", (zone_id,))
+    db.execute("UPDATE events SET zone_id=NULL WHERE zone_id=?", (zone_id,))   # keep history
+    db.execute("DELETE FROM zones WHERE id=?", (zone_id,))
+    db.commit()
+    db.close()
+    log.info(f"[zones] Deleted zone {zone_id}")
+    return jsonify({"ok": True})
+
+
+@app.route('/api/recalibrate', methods=['POST'])
+def api_recalibrate():
+    """Reset baselines (one zone, or all + tell cameras to re-take their reference frame)."""
+    data = request.get_json(silent=True) or {}
+    from server import zones, mqtt_bridge
+    zone_id = data.get('zone_id')
+    n = zones.recalibrate(int(zone_id) if zone_id else None)
+    if not zone_id:
+        for cam_id in (1, 2, 3):
+            mqtt_bridge.send_cam_command(cam_id, {"recalibrate": True})
+    return jsonify({"ok": True, "cleared": n})
+
+
+@app.route('/api/latest_frame', methods=['GET'])
+def latest_frame():
+    """Latest frame for a camera/preset (zones editor background)."""
+    cam_id = request.args.get('cam_id', type=int)
+    preset = request.args.get('preset', 0, type=int)
+    from server.db import get_db
+    db = get_db()
+    row = db.execute("SELECT * FROM frames WHERE cam_id=? AND preset=? ORDER BY ts DESC LIMIT 1",
+                     (cam_id, preset)).fetchone()
+    db.close()
+    if not row:
+        return jsonify(None)
+    yolo = json.loads(row['yolo_json'] or '{}')
+    return jsonify({"id": row['id'], "url": f"/frames/{os.path.basename(row['path'])}", "ts": row['ts'],
+                    "kind": row['kind'], "img_w": yolo.get('img_w'), "img_h": yolo.get('img_h')})
+
+
+# ============================================================
+# API: events
+# ============================================================
+@app.route('/api/events', methods=['GET'])
+def get_events():
+    limit = request.args.get('limit', 50, type=int)
+    event_type = request.args.get('type')
+    item = request.args.get('item')
+    from server.db import get_db
+    db = get_db()
+    where, args = [], []
+    if event_type:
+        where.append("e.type=?"); args.append(event_type)
+    if item:
+        where.append("e.item LIKE ?"); args.append(f"%{item}%")
+    rows = db.execute(
+        "SELECT e.*, z.name AS zone_name, f.path AS frame_path FROM events e "
+        "LEFT JOIN zones z ON z.id=e.zone_id LEFT JOIN frames f ON f.id=e.frame_id "
+        + (("WHERE " + " AND ".join(where)) if where else "") + " ORDER BY e.ts DESC LIMIT ?",
+        (*args, limit)).fetchall()
+    db.close()
+    out = []
+    for r in rows:
+        e = dict(r)
+        e['details'] = json.loads(e['details'] or '{}')
+        e['frame_url'] = f"/frames/{os.path.basename(e.pop('frame_path'))}" if e.get('frame_path') else None
+        out.append(e)
+    return jsonify(out)
+
+
+# ============================================================
+# API: live view (polled by the dashboard every second)
+# ============================================================
+ONLINE_WINDOW_S = 30   # camera counts as online if heard from (HTTP or MQTT) within this
+
+
+@app.route('/api/live', methods=['GET'])
+def api_live():
+    from server.db import get_db
+    from server import pipeline, rules
     now = time.time()
-    for c in cams:
-        c["status"] = json.loads(c.pop("status_json") or "{}")
-        c["online"] = (c["last_seen"] is not None and now - c["last_seen"] < 30
-                       and c["status"].get("online") is not False)
-        latest = db.query("SELECT id, ts, kind FROM frames WHERE cam_id=? ORDER BY id DESC LIMIT 1", (c["id"],))
-        c["latest_frame"] = latest[0] if latest else None
-    return jsonify(cams)
+    db = get_db()
+    out = []
+    for cam in db.execute("SELECT * FROM cameras ORDER BY id").fetchall():
+        cam = dict(cam)
+        # Prefer the latest frame YOLO has finished with, so boxes match the image
+        row = db.execute(
+            "SELECT * FROM frames WHERE cam_id=? AND yolo_json != '{}' ORDER BY ts DESC LIMIT 1",
+            (cam['id'],)).fetchone() or db.execute(
+            "SELECT * FROM frames WHERE cam_id=? ORDER BY ts DESC LIMIT 1",
+            (cam['id'],)).fetchone()
+        frame = None
+        if row:
+            yolo = json.loads(row['yolo_json'] or '{}')
+            frame = {
+                "id": row['id'], "url": f"/frames/{os.path.basename(row['path'])}",
+                "ts": row['ts'], "kind": row['kind'], "preset": row['preset'],
+                "person_present": bool(row['person_present']),
+                "detections": yolo.get('detections', []),
+                "img_w": yolo.get('img_w'), "img_h": yolo.get('img_h'),
+                "inference_ms": yolo.get('inference_ms'),
+            }
+        zones = []
+        for z in db.execute("SELECT id, name, preset, x, y, w, h, take_with_items FROM zones WHERE cam_id=?",
+                            (cam['id'],)).fetchall():
+            z = dict(z)
+            st = db.execute("SELECT items FROM zone_states WHERE zone_id=? ORDER BY ts DESC LIMIT 1",
+                            (z['id'],)).fetchone()
+            z['items'] = json.loads(st['items']) if st else []
+            zones.append(z)
+        frames_1m = db.execute(
+            "SELECT COUNT(*) FROM frames WHERE cam_id=? AND ts > ?", (cam['id'], now - 60)).fetchone()[0]
+        out.append({
+            **cam,
+            "online": bool(cam['last_seen'] and now - cam['last_seen'] < ONLINE_WINDOW_S),
+            "frames_last_min": frames_1m,
+            "frame": frame,
+            "zones": zones,
+        })
+    db.close()
+    from server import zones as zones_mod
+    return jsonify({"server_ts": now, "away": rules.is_away(), "presence": rules.status(),
+                    "queue_depth": pipeline.queue_depth(),
+                    "zones_queue": zones_mod.queue_depth(), "cameras": out})
 
 
-@app.get("/api/frame/<int:frame_id>.jpg")
-def frame_jpg(frame_id):
-    rows = db.query("SELECT path FROM frames WHERE id=?", (frame_id,))
-    if not rows:
-        abort(404)
-    return send_file(os.path.join(db.ROOT, rows[0]["path"]), mimetype="image/jpeg")
+@app.route('/api/away', methods=['GET', 'POST'])
+def api_away():
+    """GET → presence/away status. POST {"away": true|false} → manual toggle (dashboard button)."""
+    from server import rules
+    if request.method == 'POST':
+        body = request.get_json(silent=True) or {}
+        if 'away' not in body:
+            return jsonify({"ok": False, "error": "body must be {\"away\": true|false}"}), 400
+        rules.set_away(bool(body['away']))
+    return jsonify({"ok": True, **rules.status()})
 
 
-@app.get("/api/latest/<int:cam_id>.jpg")
-def latest_jpg(cam_id):
-    rows = db.query("SELECT path FROM frames WHERE cam_id=? ORDER BY id DESC LIMIT 1", (cam_id,))
-    if not rows:
-        abort(404)
-    resp = send_file(os.path.join(db.ROOT, rows[0]["path"]), mimetype="image/jpeg")
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
+# ============================================================
+# API: cameras status
+# ============================================================
+@app.route('/api/cameras', methods=['GET'])
+def get_cameras():
+    from server.db import get_db
+    db = get_db()
+    rows = db.execute("SELECT * FROM cameras").fetchall()
+    db.close()
+    return jsonify([dict(r) for r in rows])
 
 
-@app.get("/")
-def index():
-    return render_template("index.html")
-
-
-if __name__ == "__main__":
-    db.init()
-    mqtt_bridge.start()
-    port = int(os.getenv("SERVER_PORT", "8000"))
-    log.info("server on 0.0.0.0:%d  (data: %s)", port, db.DATA_DIR)
-    # threaded=True so slow processing on one cam doesn't block the others
-    app.run(host="0.0.0.0", port=port, threaded=True, debug=False)
+# ============================================================
+# Main
+# ============================================================
+if __name__ == '__main__':
+    _init()
+    log.info(f"[server] Starting on {HOST}:{PORT}")
+    app.run(host=HOST, port=PORT, debug=False, threaded=True)

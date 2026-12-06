@@ -7,8 +7,13 @@ venv/
 .venv/
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
 
 # Runtime data (frames, sqlite db, yolo weights)
+frames/
 data/
 *.db
 *.db-wal
@@ -20,3 +25,5 @@ data/
 Thumbs.db
 .vscode/
 .idea/
+*.swp
+*.swo
