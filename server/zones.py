@@ -62,6 +62,11 @@ def queue_depth():
     return _q.qsize()
 
 
+def busy():
+    """True while any frame is queued OR mid-diff/LLM call (used by rules to wait for zones to settle)."""
+    return _q.unfinished_tasks > 0
+
+
 def _run():
     while True:
         frame, yolo = _q.get()
@@ -113,13 +118,14 @@ def process_frame(frame, yolo):
             log.warning(f"[zones] LLM failed for '{z['name']}' — keeping old baseline, will retry next settled frame")
             continue
 
-        from server.rules import log_event
+        from server import rules
         for item in result["added"]:
-            log_event("item_added", zone_id=z["id"], item=item, frame_id=frame["id"],
-                      details={"zone": z["name"], "diff": round(frac, 3)})
+            rules.log_event("item_added", zone_id=z["id"], item=item, frame_id=frame["id"],
+                            details={"zone": z["name"], "diff": round(frac, 3)})
         for item in result["removed"]:
-            log_event("item_removed", zone_id=z["id"], item=item, frame_id=frame["id"],
-                      details={"zone": z["name"], "diff": round(frac, 3)})
+            eid = rules.log_event("item_removed", zone_id=z["id"], item=item, frame_id=frame["id"],
+                                  details={"zone": z["name"], "diff": round(frac, 3)})
+            rules.on_item_removed(z, item, frame, eid)   # alerts only while away
         update_zone_state(z["id"], result["present"], frame["id"])
         update_baseline(z["id"], frame["id"])
 

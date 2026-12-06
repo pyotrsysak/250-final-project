@@ -66,6 +66,11 @@ def queue_depth():
     return _q.qsize()
 
 
+def busy():
+    """True while any frame is queued OR being processed (unfinished_tasks drops only at task_done)."""
+    return _q.unfinished_tasks > 0
+
+
 def _run():
     from server import detect
     try:
@@ -109,13 +114,11 @@ def _process(frame):
     db.commit()
     db.close()
 
-    if yolo.get("person_present"):
-        rules.person_seen()
-
     # Zones (occlusion check, clean-baseline diff, LLM) run on their own worker thread
     from server import zones
     zones.submit(frame, yolo)
-    # TODO (M6): rules.on_frame(frame, yolo) — intrusion while away, etc.
+    # Rules: per-camera presence (→ departure), intrusion while away
+    rules.on_frame(frame, yolo)
 
     with _frame_cond:
         _latest_processed[(cam_id, frame["preset"])] = {

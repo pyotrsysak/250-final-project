@@ -119,3 +119,23 @@ non-JPEG body correctly rejected with 400.
 **Tests:**
 - Scripted scenario through the real `/api/frame` + YOLO + zones worker (LLM mocked to count calls): first frame → inventory; same scene → no call; **25% brighter → diff 0.000, no call**; `during` frame ignored; **person over zone → occluded, baseline frozen**; item placed → 1 call → `item_added keys`; unchanged → no call; item removed → 1 call → `item_removed keys`.
 - Real Claude, real browser: drew a "desk" zone in the editor, posted a desk frame then one with a phone in it → diff 0.070 → `item_added phone @ desk` in 2.5 s; YOLO independently boxed "cell phone 0.62".
+
+## [server] ✅ M6 — Rules: departure, forgotten items, away mode, intrusion, cooldowns (Dec 5, 2026, ~4:15 PM)
+
+**What:** `server/rules.py`, wired into the YOLO pipeline (every frame), the zones worker (item removals), Telegram (`/away`, `/home`, `/status`) and the dashboard (presence pill + "Set away / I'm home" button, `POST /api/away`).
+
+**Departure is NOT "no person for 20 s".** Cameras only send frames when something moves, so someone sitting still produces *no frames*, and a plain timer would call that a departure. Instead we keep each camera's **latest view** (did its last processed frame contain a person?). The house is empty only when **every online camera's latest view is person-free**, and departure fires once that has held for `DEPARTURE_SECONDS` (20). Sitting still → your latest view still shows you → no departure. Cameras that stop sending heartbeats (offline) are ignored rather than trusted forever. With no camera online we never guess a departure.
+
+State machine: `(empty) → PRESENT` (person seen) `→ CLEARING` (all views clear) `→ AWAY` (20 s), `CLEARING → PRESENT` if anyone reappears, `AWAY → /home` re-arms.
+
+**On departure:** log `departure`, enable away mode, then **wait for the pipeline + zones workers to go idle** (the LLM may still be diffing the frame you left in) and for no camera to be mid-motion, max 30 s, then for each zone whose latest state contains a take-with item → `forgotten_item` events + **one** Telegram alert per zone with the zone crop ("📸 You left your phone on the desk!").
+
+**While away:** person (YOLO conf ≥ 0.5) → `intrusion` alert with the annotated frame; tracked item removed → alert; laptop unplugged / battery ≤ 20% (psutil, the virtual sensor) → alert. After a *manual* `/away` these are armed only after a 30 s grace period (`MANUAL_AWAY_GRACE_S`), so the camera seeing you walk out isn't an "intruder". Auto-departure needs no grace, since every camera was already empty for 20 s.
+
+**Cooldowns:** same (type, zone/camera, item) at most once per 5 min (`ALERT_COOLDOWN_SECONDS`). Every alert records departure→delivered latency (`alert_latency_ms`). One alert can cover several events (`notify` marks a list of event ids `notified=1`).
+
+**Works with today's firmware:** the M1 sketch posts a `snap` every 2 s. Rules use every processed frame, so presence/departure/intrusion already work. Item tracking still needs M4's `settled` frames.
+
+**Tests:**
+- Scripted harness (temp DB, departure 2 s, Telegram mocked): **45/45 checks pass**: no departure before anyone seen; sitting still → none; cam2 empty but cam3 still sees you → none; cam3 goes offline → departure in 2.0–2.5 s; forgotten phone (take-with) alerted, book (not take-with) not; low-confidence person → no intrusion; intrusion cooldown per camera; removal from a pre-departure frame ignored; `/home` re-arms; all cams offline → no departure; **departure waits while a zone diff is still running, then alerts**; forgotten-item cooldown; manual-away grace; unplugged / low battery; list event ids marked notified; `/api/away` + `/api/live`.
+- **Live, real server + real YOLO + real Claude + real Telegram to a phone:** desk zone (take-with keys/wallet/phone) → Claude inventory `["phone"]` → person frame (present) → empty desk → **departure after 20.9 s** of empty frames → "📸 You left your phone on the desk!" **delivered 1.16 s after departure** → person frame while away → intrusion alert (conf 0.84) delivered in 2.2 s → dashboard "I'm home" button toggles back.

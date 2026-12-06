@@ -6,6 +6,9 @@ h1 { color: #e94560; margin-bottom: 5px; }
 .pill { font-size: 12px; padding: 2px 10px; border-radius: 10px; background: #0f3460; color: #9ab; }
 .pill.away { background: #6a2d2d; color: #f3b0b0; }
 .pill.home { background: #2d6a4f; color: #95d5b2; }
+.pill.warn { background: #6a5a2d; color: #f3dfb0; }
+.pill-btn { font-size: 12px; padding: 2px 12px; border-radius: 10px; border: 1px solid #4a6fa5; background: transparent; color: #cde; cursor: pointer; }
+.pill-btn:hover { background: #0f3460; }
 nav { margin-bottom: 20px; }
 nav a { color: #e94560; text-decoration: none; margin-right: 15px; font-weight: 500; }
 nav a.active { text-decoration: underline; }

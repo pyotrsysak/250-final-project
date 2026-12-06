@@ -122,7 +122,15 @@ async def cmd_status(update, context):
     db = _db()
     cams = db.execute("SELECT * FROM cameras ORDER BY id").fetchall()
     db.close()
-    lines = [f"Away mode: {'ON 🔒' if rules.is_away() else 'OFF 🏠'}"]
+    st = rules.status()
+    lines = [f"Away mode: {'ON 🔒' if st['away'] else 'OFF 🏠'}"]
+    if not st["away"]:
+        if st["departure_in_s"] is not None:
+            lines.append(f"👀 Nobody on camera — departure in {st['departure_in_s']:.0f}s")
+        elif st["present"]:
+            lines.append(f"🙋 Someone's home (last seen {_ago(st['last_person_ts'])})")
+        else:
+            lines.append("Nobody seen yet")
     for c in cams:
         online = c["last_seen"] and time.time() - c["last_seen"] < 30
         saved = f", {100 - 100 * c['sent'] // c['captured']}% frames filtered" if c["captured"] else ""
@@ -241,7 +249,9 @@ async def cmd_history(update, context):
 async def cmd_away(update, context):
     from server import rules
     rules.set_away(True)
-    await update.message.reply_text("Away mode ON 🔒 I'll alert you if anything happens.")
+    await update.message.reply_text(
+        f"Away mode ON 🔒 Checking your zones for anything you left…\n"
+        f"Intrusion alerts arm in {rules.MANUAL_AWAY_GRACE_S:.0f}s (time to walk out).")
 
 
 @guarded

@@ -47,6 +47,8 @@ def _init():
     from server import pipeline, zones
     pipeline.start()
     zones.start()   # zone diff + LLM worker (fed by the pipeline)
+    from server import rules
+    rules.start()   # departure / away-mode tick loop (1 s)
 
     # Start MQTT (non-blocking, tolerates missing broker)
     from server.mqtt_bridge import start_mqtt
@@ -381,8 +383,21 @@ def api_live():
         })
     db.close()
     from server import zones as zones_mod
-    return jsonify({"server_ts": now, "away": rules.is_away(), "queue_depth": pipeline.queue_depth(),
+    return jsonify({"server_ts": now, "away": rules.is_away(), "presence": rules.status(),
+                    "queue_depth": pipeline.queue_depth(),
                     "zones_queue": zones_mod.queue_depth(), "cameras": out})
+
+
+@app.route('/api/away', methods=['GET', 'POST'])
+def api_away():
+    """GET → presence/away status. POST {"away": true|false} → manual toggle (dashboard button)."""
+    from server import rules
+    if request.method == 'POST':
+        body = request.get_json(silent=True) or {}
+        if 'away' not in body:
+            return jsonify({"ok": False, "error": "body must be {\"away\": true|false}"}), 400
+        rules.set_away(bool(body['away']))
+    return jsonify({"ok": True, **rules.status()})
 
 
 # ============================================================

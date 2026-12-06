@@ -49,7 +49,7 @@ def send_alert(text, photo=None, event_id=None, t_origin=None):
     """Queue an alert to every allowlisted chat. Returns immediately.
 
     photo:    JPEG bytes or a file path (optional)
-    event_id: events.id to mark notified=1 once delivered (optional)
+    event_id: events.id (or a list of ids) to mark notified=1 once delivered (optional)
     t_origin: when the triggering thing happened (e.g. departure ts) → alert latency metric
     """
     start()
@@ -109,8 +109,10 @@ def _deliver(alert):
         from server.db import get_db, record_metric
         db = get_db()
         record_metric("alert_latency_ms", latency_ms, db=db)
-        if alert["event_id"]:
-            db.execute("UPDATE events SET notified=1 WHERE id=?", (alert["event_id"],))
+        ids = alert["event_id"]
+        ids = [ids] if isinstance(ids, int) else list(ids or [])
+        if ids:   # one alert can cover several events (e.g. "keys and wallet" on one zone)
+            db.execute(f"UPDATE events SET notified=1 WHERE id IN ({','.join('?' * len(ids))})", ids)
         db.commit()
         db.close()
 

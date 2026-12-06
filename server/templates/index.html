@@ -12,6 +12,8 @@
     <p class="subtitle">
         3-Camera Home Monitor
         <span id="mode" class="pill">…</span>
+        <span id="presence" class="pill">…</span>
+        <button id="awayBtn" class="pill-btn" onclick="toggleAway()">…</button>
         <span id="queue" class="pill">queue: –</span>
     </p>
 
@@ -80,6 +82,31 @@
 
     // Only swap an <img> when the frame actually changes, so the page doesn't flicker.
     const lastFrameId = {};
+    // Presence / departure state from the rules engine (server/rules.py)
+    let awayNow = false;
+    function renderPresence(away, p) {
+        awayNow = away;
+        const el = document.getElementById('presence');
+        if (away) {
+            el.textContent = p.alerts_armed_in_s != null ? `alerts arm in ${Math.ceil(p.alerts_armed_in_s)}s`
+                                                         : 'watching for intruders';
+            el.className = 'pill away';
+        } else if (p.departure_in_s != null) {
+            el.textContent = `nobody on camera · departure in ${Math.ceil(p.departure_in_s)}s`;
+            el.className = 'pill warn';
+        } else {
+            el.textContent = p.present ? 'someone home' : 'nobody seen yet';
+            el.className = 'pill';
+        }
+        document.getElementById('awayBtn').textContent = away ? "I'm home" : 'Set away';
+    }
+    async function toggleAway() {
+        const r = await fetch('/api/away', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                            body: JSON.stringify({away: !awayNow})});
+        const p = await r.json();
+        renderPresence(p.away, p);
+    }
+
     async function refresh() {
         try {
             const r = await fetch('/api/live');
@@ -87,6 +114,7 @@
             const mode = document.getElementById('mode');
             mode.textContent = data.away ? 'AWAY MODE' : 'home';
             mode.className = 'pill ' + (data.away ? 'away' : 'home');
+            renderPresence(data.away, data.presence || {});
             document.getElementById('queue').textContent = `YOLO queue: ${data.queue_depth} · zones queue: ${data.zones_queue}`;
 
             const box = document.getElementById('cameras');
