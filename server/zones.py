@@ -58,10 +58,19 @@ PERSON_SKIP_CONF = float(os.getenv("PERSON_SKIP_CONF", 0.6))    # YOLO person th
 ANY_ITEM = "anything"                                           # take-with entry: alert for ANY new object
 DEFAULT_TAKE_WITH = [ANY_ITEM]
 LLM_RETRY_S = float(os.getenv("ZONE_LLM_RETRY_S", 60))   # same picture after a blocked/failed LLM call → wait this long
+# One confirmation look this long after each change, on a still frame, even if nothing moved since.
+# The first frame after a change is often taken just as the hand leaves; and since the pixel gate only
+# re-asks the LLM when the picture changes, a single wrong answer would otherwise stick forever. 0 = off.
+CONFIRM_S = float(os.getenv("ZONE_CONFIRM_S", 10))
+# Picture differs this much from the calibration → probably the camera moved: Setup page says recalibrate.
+STALE_CALIB_FRAC = float(os.getenv("ZONE_STALE_CALIB_FRAC", 0.4))   # moved cam: 0.54-0.92; a cup: ~0.15
 
 # zone id → (crop, ts) of the last LLM call that came back blocked/failed. With a frame every 5 s, a hand
 # resting on the desk (or a camera that's just covered) would otherwise cost an LLM call per frame.
 _last_unusable = {}
+_confirm_due = {}     # zone id → ts after which one confirmation LLM look is due
+_calib_diff = {}      # zone id → latest pixel diff vs the calibration (for the stale-calibration warning)
+_calib_cache = {}     # zone id → (calib frame id, calib crop), so the background isn't re-decoded per frame
 
 _q = queue.Queue()
 _worker = None
@@ -125,24 +134,34 @@ def process_frame(frame, yolo):
             _calibrate(z, frame, crop, hints)
             continue
 
+        cached = _calib_cache.get(z["id"])
+        if not cached or cached[0] != calib["frame_id"]:
+            cached = _calib_cache[z["id"]] = (calib["frame_id"], crop_zone(Image.open(calib["path"]).convert("RGB"), z))
+        calib_crop = cached[1]
+        _note_calib_diff(z, diff_fraction(calib_crop, crop))
+
         # Cheap gate: has the picture changed since the LLM last looked (the "checked" baseline)?
         base = get_baseline(z["id"]) or calib
         base_crop = crop_zone(Image.open(base["path"]).convert("RGB"), z)
         frac = diff_fraction(base_crop, crop)
         record_metric("zone_diff_frac", frac)
+        confirming = False
         if frac < ZONE_CHANGE_FRAC:
-            # Unchanged → keep the SAME baseline (refreshing it every quiet frame would let a slow change
-            # creep in unseen). Lighting drift eventually crosses the threshold → one LLM check → moves then.
-            log.info(f"[zones] '{z['name']}' unchanged (diff {frac:.3f} < {ZONE_CHANGE_FRAC})")
-            continue
-
-        log.info(f"[zones] '{z['name']}' CHANGED (diff {frac:.3f}) vs frame {base['frame_id']} → LLM vs calibration")
+            due = _confirm_due.get(z["id"])
+            if not (due and frame["ts"] >= due):
+                # Unchanged → keep the SAME baseline (refreshing it every quiet frame would let a slow change
+                # creep in unseen). Lighting drift eventually crosses the threshold → one LLM check → moves then.
+                log.info(f"[zones] '{z['name']}' unchanged (diff {frac:.3f} < {ZONE_CHANGE_FRAC})")
+                continue
+            confirming = True
+            log.info(f"[zones] '{z['name']}' CONFIRM: second look at a still frame after the last change")
+        else:
+            log.info(f"[zones] '{z['name']}' CHANGED (diff {frac:.3f}) vs frame {base['frame_id']} → LLM vs calibration")
         if _skip_llm_retry(z, crop):
             continue
         from server import llm
         state = get_zone_state(z["id"])
         known = state["items"] if state else []
-        calib_crop = crop_zone(Image.open(calib["path"]).convert("RGB"), z)
         result = llm.new_objects(calib_crop, crop, known, z["name"], hints)
         if result is None or result["blocked"]:
             _last_unusable[z["id"]] = (crop, time.time())
@@ -153,6 +172,10 @@ def process_frame(frame, yolo):
                 record_metric("zone_occluded_llm", 1)
             continue
         _last_unusable.pop(z["id"], None)
+        if confirming or CONFIRM_S <= 0:
+            _confirm_due.pop(z["id"], None)
+        else:
+            _confirm_due[z["id"]] = frame["ts"] + CONFIRM_S
 
         # present = everything not in the calibrated background; added/removed = change vs last time
         present = result["present"]
@@ -169,6 +192,20 @@ def process_frame(frame, yolo):
         update_zone_state(z["id"], present, frame["id"])
         update_baseline(z["id"], frame["id"])
         log.info(f"[zones] '{z['name']}' now has: {present or 'nothing new'} (+{added} -{removed})")
+
+
+def _note_calib_diff(z, frac):
+    prev = _calib_diff.get(z["id"])
+    _calib_diff[z["id"]] = frac
+    if frac >= STALE_CALIB_FRAC and (prev is None or prev < STALE_CALIB_FRAC):
+        log.warning(f"[zones] '{z['name']}': picture is {frac:.0%} different from the calibration. "
+                    f"If the camera moved, clear the surface and Calibrate again.")
+
+
+def calib_status(zone_id):
+    """For the Setup page: (latest diff vs calibration or None, looks stale?)."""
+    d = _calib_diff.get(zone_id)
+    return d, d is not None and d >= STALE_CALIB_FRAC
 
 
 def _skip_llm_retry(z, crop):
@@ -200,6 +237,7 @@ def _calibrate(z, frame, crop, hints=()):
     db.close()
     update_baseline(z["id"], frame["id"])
     update_zone_state(z["id"], [], frame["id"])   # nothing is "new" relative to itself
+    _calib_diff[z["id"]] = 0.0
     log.info(f"[zones] '{z['name']}' CALIBRATED on frame {frame['id']} (background has: {result['present'] or 'nothing'})")
 
 
@@ -334,5 +372,7 @@ def recalibrate(zone_id=None):
         db.execute("DELETE FROM baselines WHERE zone_id=?", (zone_id,))
     db.commit()
     db.close()
+    for d in (_calib_diff, _confirm_due, _calib_cache):
+        d.clear() if zone_id is None else d.pop(zone_id, None)
     log.info(f"[zones] Recalibrate: {n} zone(s) will re-calibrate on their next clean frame")
     return n

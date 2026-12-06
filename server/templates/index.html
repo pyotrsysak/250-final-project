@@ -31,7 +31,7 @@
         <div id="events"><p class="empty">Loading…</p></div>
     </div>
     <p class="footer">Live — polling every 1s. <span style="color:#ff6b6b">■</span> person
-        <span style="color:#4dabf7">■</span> object <span style="color:#ffd43b">■</span> zone</p>
+</p>
 
     <script>
     const fmtAgo = (ts, now) => {
@@ -128,7 +128,7 @@
             mode.textContent = data.away ? 'AWAY MODE' : 'home';
             mode.className = 'pill ' + (data.away ? 'away' : 'home');
             renderPresence(data.away, data.presence || {});
-            document.getElementById('queue').textContent = `YOLO queue: ${data.queue_depth} · zones queue: ${data.zones_queue}`;
+            document.getElementById('queue').textContent = `YOLO queue: ${data.queue_depth} · Claude queue: ${data.zones_queue}`;
 
             const box = document.getElementById('cameras');
             const changed = data.cameras.some(c => (c.frame?.id ?? null) !== (lastFrameId[c.id] ?? null))
@@ -155,7 +155,7 @@
                 <div class="event-row">
                     <span class="event-type">${esc(e.type)}</span>
                     <span class="event-time">${new Date(e.ts * 1000).toLocaleTimeString()}</span>
-                    <span>${e.item ? esc(e.item) : ''} ${e.zone_name ? '@ ' + esc(e.zone_name) : ''}</span>
+                    <span>${e.item ? esc(e.item) : ''} ${e.where ? 'on ' + esc(e.where) : ''}</span>
                 </div>`).join('') : '<p class="empty">No events yet.</p>';
         } catch (e) { console.error(e); }
     }
@@ -166,18 +166,62 @@
     </script>
 
 {% elif page == 'events' %}
+    <style>
+        .filters { display: flex; gap: 10px; margin-bottom: 14px; align-items: center; }
+        .filters select, .filters input { background: #0a0a1a; border: 1px solid #0f3460; color: #eee; padding: 6px 9px; border-radius: 5px; font-size: 13px; }
+        .ev { display: grid; grid-template-columns: 170px 130px 1fr 96px; gap: 14px; align-items: center;
+              background: #16213e; padding: 8px 14px; border-radius: 6px; margin-bottom: 6px; font-size: 13px; }
+        .ev .when { color: #9ab; font-variant-numeric: tabular-nums; }
+        .ev .when small { color: #667; display: block; }
+        .ev .type { color: #e94560; font-weight: 600; }
+        .ev .what b { color: #ffd43b; font-weight: 600; }
+        .ev .what small { color: #778; display: block; margin-top: 2px; }
+        .ev img { width: 96px; height: 72px; object-fit: cover; border-radius: 4px; cursor: zoom-in; }
+        .sent { color: #95d5b2; font-size: 11px; margin-left: 6px; }
+    </style>
     <div class="events-section">
-        <h2>Events</h2>
-        {% for event in events %}
-        <div class="event-row">
-            <span class="event-type">{{ event.type }}</span>
-            <span class="event-time">{{ event.ts | int }}</span>
-            <span>{% if event.item %}{{ event.item }}{% endif %} {% if event.zone_id %}zone {{ event.zone_id }}{% endif %}</span>
+        <div class="filters">
+            <select id="ftype" onchange="loadEvents()">
+                <option value="">All events</option>
+                {% for t in event_types %}<option value="{{ t }}">{{ t | replace('_', ' ') }}</option>{% endfor %}
+            </select>
+            <input id="fitem" placeholder="Filter by item (e.g. lighter)" oninput="loadEvents()">
+            <span class="footer" style="margin:0">auto-refreshes every 5 s</span>
         </div>
-        {% else %}
-        <p class="empty">No events yet.</p>
-        {% endfor %}
+        <div id="evlist"><p class="empty">Loading…</p></div>
     </div>
+    <script>
+    const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+    const LABEL = {item_added: 'Added', item_removed: 'Removed', forgotten_item: 'Forgotten item',
+                   departure: 'Left home', home: 'Back home', intrusion: 'Intrusion',
+                   person_entered: 'Person seen', person_left: 'Person gone',
+                   battery_low: 'Battery low', unplugged: 'Unplugged'};
+    function detail(e) {
+        const d = e.details || {};
+        if (e.type === 'departure') return d.reason === 'location' ? `${esc(d.who || '')} is ${d.distance_m} m from home`
+                                         : d.reason === 'manual' ? 'set away by hand' : 'nobody on camera';
+        if (e.type === 'home') return d.reason === 'location' ? 'arrived (phone location)' : 'set home by hand';
+        if (e.type === 'intrusion') return d.person_conf ? `person (${d.person_conf.toFixed(2)})` : 'motion';
+        if (d.diff != null) return `picture changed ${(d.diff * 100).toFixed(1)}%`;
+        return '';
+    }
+    async function loadEvents() {
+        const q = new URLSearchParams({limit: 200});
+        const t = document.getElementById('ftype').value, it = document.getElementById('fitem').value.trim();
+        if (t) q.set('type', t); if (it) q.set('item', it);
+        const evs = await (await fetch('/api/events?' + q)).json();
+        document.getElementById('evlist').innerHTML = evs.length ? evs.map(e => {
+            const dt = new Date(e.ts * 1000);
+            return `<div class="ev">
+                <span class="when">${dt.toLocaleTimeString()}<small>${dt.toLocaleDateString(undefined, {weekday: 'short', month: 'short', day: 'numeric'})}</small></span>
+                <span class="type">${esc(LABEL[e.type] || e.type)}${e.notified ? '<span class="sent" title="pushed to Telegram">📲</span>' : ''}</span>
+                <span class="what">${e.item ? `<b>${esc(e.item)}</b>` : ''}${e.where ? ` on ${esc(e.where)}` : ''}<small>${detail(e)}</small></span>
+                ${e.frame_url ? `<a href="${e.frame_url}" target="_blank"><img src="${e.frame_url}" loading="lazy"></a>` : '<span></span>'}
+            </div>`; }).join('') : '<p class="empty">No events match.</p>';
+    }
+    loadEvents();
+    setInterval(() => { if (document.activeElement?.id !== 'fitem') loadEvents(); }, 5000);
+    </script>
 {% else %}
     <p class="empty">{{ page | capitalize }} page — coming in a later milestone (zones: M5, metrics: M8).</p>
 {% endif %}

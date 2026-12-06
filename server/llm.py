@@ -88,11 +88,12 @@ these standard names when it fits: {vocab}."""
 NEW_OBJECTS_PROMPT = """Two pictures of the same "{zone}" area in a home, from the same fixed low-resolution camera.
 Image 1 is the calibrated BACKGROUND: how the area normally looks. Image 2 is NOW.
 
-List every object in NOW that is not part of the BACKGROUND, i.e. anything that was placed there since.
+List every object you can see in NOW that is not part of the BACKGROUND, i.e. anything that was placed there since.
 Objects that are also in the BACKGROUND are not new, even if lit differently or shifted slightly: leave them out.
-Ignore lighting changes, shadows and image noise.
-Objects reported last time: {known}. If the same object is still there, use exactly the same name.
-Only report what you can actually see; when unsure, leave it out.
+Ignore lighting changes, shadows and image noise. Judge NOW only by what is visible in it: objects are often
+taken away, so never list something you can't see in NOW.
+Names used for this area before (for naming only, NOT a hint about what is there now): {known}. If you see one of
+those objects, use exactly that name.
 """ + NAMING + """
 """ + BLOCKED_RULE.replace("the image you are judging", "NOW")
 

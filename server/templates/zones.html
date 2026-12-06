@@ -64,9 +64,11 @@
                     <h3><span>${esc(cam.name)}${z.preset ? ' · preset ' + z.preset : ''}</span>
                         <span class="${cam.online ? 'online' : 'offline'}">${cam.online ? 'online' : 'offline'}</span></h3>
                     ${f ? `<img src="${f.url}">` : '<div class="noimg">No frame yet</div>'}
-                    <div class="calib ${z.calibrated ? '' : 'no'}">${z.calibrated
-                        ? '✓ Calibrated: anything not in the empty background gets flagged'
-                        : '⚠ Not calibrated yet: clear the surface; the next still frame becomes the background'}</div>
+                    <div class="calib ${z.calibrated && !z.calib_stale ? '' : 'no'}">${!z.calibrated
+                        ? '⚠ Not calibrated yet: clear the surface; the next still frame becomes the background'
+                        : z.calib_stale
+                        ? `⚠ The picture is ${Math.round(z.calib_diff * 100)}% different from the calibration. If the camera moved: clear the surface, then Calibrate.`
+                        : '✓ Calibrated: anything not in the empty background gets flagged'}</div>
                     <div class="sees">New since calibration: <b>${esc(z.items.join(', ') || 'nothing')}</b></div>
                     <label>What is this camera watching?</label>
                     <input type="text" value="${esc(d.name)}" maxlength="40" placeholder="e.g. desk, nightstand, door tray"

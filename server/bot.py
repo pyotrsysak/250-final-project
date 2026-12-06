@@ -25,13 +25,13 @@ CAM_NAMES = {1: "cam1", 2: "cam2", 3: "cam3"}
 HELP = """Did I Forget It? 🏠
 
 /status — cameras, away mode, battery
-/snap [cam|zone] — fresh photo (e.g. /snap 2, /snap desk, or /snap for all)
+/snap [camera] — fresh photo (e.g. /snap 2, /snap desk, or /snap for all)
 /where <item> — where did I last see it?
 /history <item> — recent events for an item
 /sethome — set home (then send your location)
 /away, /home — toggle away mode by hand
 /battery — laptop battery
-/recalibrate — reset zone baselines
+/recalibrate — re-learn the empty background (clear the surfaces first!)
 /testalert — send a test push alert
 
 📍 Automatic departure: share your Live Location with me once
@@ -160,7 +160,7 @@ async def cmd_snap(update, context):
     arg = " ".join(context.args).strip()
     targets = _resolve_target(arg)
     if not targets:
-        await update.message.reply_text(f"Don't know '{arg}'. Try a camera (1-3) or a zone name.")
+        await update.message.reply_text(f"Don't know '{arg}'. Try a camera (1-3) or its name (e.g. desk).")
         return
 
     t0 = time.time()
@@ -216,7 +216,7 @@ async def cmd_where(update, context):
     db.close()
 
     if not hits:
-        msg = f"I don't see {item} in any zone right now."
+        msg = f"I don't see {item} on any camera right now."
         if last_ev:
             msg += f"\nLast event: {last_ev['type']} on {last_ev['zone_name'] or '?'} {_ago(last_ev['ts'])}."
         await update.message.reply_text(msg)
@@ -258,7 +258,7 @@ async def cmd_away(update, context):
     from server import rules
     rules.set_away(True)
     await update.message.reply_text(
-        f"Away mode ON 🔒 Checking your zones for anything you left…\n"
+        f"Away mode ON 🔒 Checking your cameras for anything you left…\n"
         f"Intrusion alerts arm in {rules.MANUAL_AWAY_GRACE_S:.0f}s (time to walk out).")
 
 
@@ -333,8 +333,8 @@ async def cmd_recalibrate(update, context):
     n = zones.recalibrate()
     for cam_id in CAM_NAMES:
         mqtt_bridge.send_cam_command(cam_id, {"recalibrate": True})
-    await update.message.reply_text(f"♻️ Cleared {n} zone baselines and told cameras to recalibrate. "
-                                    f"The next clean settled frame becomes the new baseline.")
+    await update.message.reply_text(f"♻️ Recalibrating {n} camera(s). "
+                                    f"Each camera's next still frame becomes its empty background: anything that shows up later gets flagged.")
 
 
 @guarded

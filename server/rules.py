@@ -164,12 +164,19 @@ def on_frame(frame, yolo):
 
 
 def on_item_removed(zone, item, frame, event_id):
-    """Called by zones.py after logging item_removed. While away → someone took something."""
+    """Called by zones.py after logging item_removed. While away → someone took something.
+    Only for the zone's watched (take-with) items, or any item if it watches "anything": a cup
+    you don't care about disappearing isn't worth a push. (The event is logged either way.)"""
     with _lock:
         away, armed_at = _away_mode, _armed_at
     # Only frames captured after alerts were armed: an item the person took *as they left*
     # is processed slightly after departure, but its frame predates it.
     if not away or frame["ts"] <= armed_at:
+        return
+    watched = zone.get("take_with_items") or "[]"
+    watched = json.loads(watched) if isinstance(watched, str) else watched
+    if ANY_ITEM not in watched and item not in watched:
+        log.info(f"[rules] {item} removed from {zone['name']} while away, not a watched item → no alert")
         return
     if _in_cooldown('item_removed', zone["id"], item):
         return

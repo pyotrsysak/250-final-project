@@ -229,3 +229,17 @@ in < 2 s, both via `mosquitto_pub` and the dashboard button.
 **Limitation (important): the phone is our Wi-Fi.** Everything runs on the iPhone hotspot, so when the phone leaves, the cameras and the laptop lose the network too, and the alert can't be sent. For real use the system needs home Wi-Fi (the cameras just need 2.4 GHz). For the in-class demo, we "leave" by sending the bot a dropped pin somewhere > 150 m away (📎 → Location → move the map → Send Selected Location); a pin back at home = arrival.
 
 **Tests:** geofence harness, all pass: no home → asks for /sethome; 140 m still home; ±500 m fix ignored; 400 m → departure + away; 120 m on the way back still away (hysteresis); 60 m → arrival; manual away not cancelled by a home fix; two people (one home → no departure; both out → departure; expired share doesn't block). Rules harness (with camera departure turned on) and the "anything" check still pass.
+
+## [server] Phantom cup, stale calibration, readable Events page (Dec 6, 2026, ~1:50 PM)
+
+**Bug (live): took the cup out, dashboard still said "cup, lighter, spoon".** Two causes, both fixed:
+1. **The prompt primed Claude.** It said "objects reported last time: cup, lighter, spoon; if still there, use the same name". On the cup-less frame Claude answered `cup, lighter, spoon` with that line and `lighter, spoon` without it (same images, reproduced). Reworded: the list is "for naming only, NOT a hint about what is there now; objects are often taken away, never list something you can't see". Same frames: cup-less → `lighter, spoon` (2/2), with cup → `cup, lighter, spoon`.
+2. **One wrong answer stuck forever.** The pixel gate only re-asks Claude when the picture changes, and the checked frame becomes the new reference. Nothing moved after the wrong answer, so it was never re-checked. Now each change gets **one confirmation look ~10 s later on a still frame** (`ZONE_CONFIRM_S`), even if nothing moved: +1 LLM call per change, and a wrong first answer (often taken just as the hand leaves) gets corrected. Tested with scripted answers: wrong answer → corrected on the confirmation look, item_removed logged, then no further calls while quiet.
+
+**Stale calibration.** cam 2 was moved overnight; its background was still yesterday's view (54% of pixels different), and the Setup page said "✓ Calibrated". Each frame is now also diffed against the calibration (cached, cheap); ≥ 40% different (`ZONE_STALE_CALIB_FRAC`; measured: moved camera 54-92%, a cup ~15%) → Setup page shows "the picture is 54% different from the calibration. If the camera moved: clear the surface, then Calibrate" and the log warns once.
+
+**Removal alerts only for watched items.** While away, every removed item used to push an alert (a cup too). Now only items ticked on the Setup page (or any item if "★ anything new" is ticked) push; everything is still logged.
+
+**Events page rewritten:** local date + time, readable labels (Added / Removed / Left home / Back home / Intrusion…), where it happened by camera name (never "zone 3"), a thumbnail of the frame, 📲 if it was pushed to Telegram, filter by type and item, auto-refresh. "Zone" wording removed from Telegram replies and the dashboard too: from the user's point of view a camera *is* the area it watches.
+
+**Also caught by the harness before it went live:** the calibration-cache code used `calib["id"]`, but the row's key is `frame_id`: the zone worker would have crashed on every frame.

@@ -150,9 +150,9 @@ def zones_page():
 def events_page():
     from server.db import get_db
     db = get_db()
-    events = db.execute("SELECT * FROM events ORDER BY ts DESC LIMIT 100").fetchall()
+    types = [r[0] for r in db.execute("SELECT DISTINCT type FROM events ORDER BY type").fetchall()]
     db.close()
-    return render_template('index.html', cameras=[], events=[dict(e) for e in events], page='events')
+    return render_template('index.html', cameras=[], event_types=types, page='events')
 
 
 @app.route('/metrics')
@@ -330,6 +330,9 @@ def get_events():
         e = dict(r)
         e['details'] = json.loads(e['details'] or '{}')
         e['frame_url'] = f"/frames/{os.path.basename(e.pop('frame_path'))}" if e.get('frame_path') else None
+        # Where it happened, in the user's words: the camera's name ("desk"), never a zone id
+        cam_id = e['details'].get('cam_id')
+        e['where'] = e.pop('zone_name') or (f"cam{cam_id}" if cam_id else None)
         out.append(e)
     return jsonify(out)
 
@@ -344,6 +347,7 @@ ONLINE_WINDOW_S = 30   # camera counts as online if heard from (HTTP or MQTT) wi
 def api_live():
     from server.db import get_db
     from server import pipeline, rules
+    from server import zones as zones_mod
     now = time.time()
     db = get_db()
     out = []
@@ -375,6 +379,7 @@ def api_live():
                             (z['id'],)).fetchone()
             z['items'] = json.loads(st['items']) if st else []
             z['calibrated'] = z.pop('calib_frame_id') is not None
+            z['calib_diff'], z['calib_stale'] = zones_mod.calib_status(z['id'])
             zones.append(z)
         frames_1m = db.execute(
             "SELECT COUNT(*) FROM frames WHERE cam_id=? AND ts > ?", (cam['id'], now - 60)).fetchone()[0]
@@ -386,7 +391,6 @@ def api_live():
             "zones": zones,
         })
     db.close()
-    from server import zones as zones_mod
     return jsonify({"server_ts": now, "away": rules.is_away(), "presence": rules.status(),
                     "queue_depth": pipeline.queue_depth(),
                     "zones_queue": zones_mod.queue_depth(), "cameras": out})
