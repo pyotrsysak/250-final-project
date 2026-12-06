@@ -31,6 +31,8 @@ import threading
 
 from server.db import get_db
 
+ANY_ITEM = "anything"   # take-with wildcard (same value as zones.ANY_ITEM)
+
 log = logging.getLogger(__name__)
 
 # --- Configuration (.env) ---
@@ -232,6 +234,7 @@ def _after_departure(t0):
 
 def check_forgotten_items(t0=None):
     """For each zone whose latest state still holds a take-with item → one alert per zone.
+    Take-with "anything" = any object on the surface that wasn't there at calibration.
 
     Returns list of (zone_name, [items]) that were alerted.
     """
@@ -247,8 +250,10 @@ def check_forgotten_items(t0=None):
                            (zone['id'],)).fetchone()
         if not take_with or not state:
             continue
-        left = [i for i in take_with if i in json.loads(state['items'])
-                and not _in_cooldown('forgotten_item', zone['id'], i)]
+        items = json.loads(state['items'])
+        # "anything" (the default): every object that isn't part of the calibrated background counts
+        wanted = items if ANY_ITEM in take_with else [i for i in take_with if i in items]
+        left = [i for i in wanted if not _in_cooldown('forgotten_item', zone['id'], i)]
         if not left:
             continue
         # Photo: the zone's latest clean view (its baseline), cropped to the zone

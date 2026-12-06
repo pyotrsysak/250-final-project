@@ -195,3 +195,19 @@ in < 2 s, both via `mosquitto_pub` and the dashboard button.
 - **Fix: open vocabulary.** Claude names any portable item (short, generic, lowercase), using our standard names when they fit (list grew to 30: + lighter, vape, lip balm, earbuds, remote, mug, cup, tablet, hat, cards) and reusing names already recorded for that camera. A small alias map keeps names consistent ("car keys"/"key" → keys, "iPhone" → phone, "AirPods" → airpods case). Setup page chips = standard names + anything Claude has seen there. Test on the real frame: `['lighter']`, paper towel correctly ignored.
 - **Baseline creep (same class of bug as the firmware one):** every "unchanged" frame used to replace the baseline, so a change slower than 3% per frame could sneak in unseen. Now the baseline only moves after the LLM has looked.
 - **Cost leak:** with a frame every 5 s, a view the LLM calls "blocked" (hand resting on the desk, camera pointed at the ceiling) cost one call per frame (~12/min). Now: same picture as the last blocked/failed call → don't ask again for 60 s (`ZONE_LLM_RETRY_S`). Verified live: one call, then skipped.
+
+## [server] Calibrate on the empty background, flag anything new (Dec 5, 2026, ~7 PM)
+
+**Request:** any object a college student might leave on a desk (pens, pencils, anything) should count, even if it isn't on our list. Calibrate each camera on the empty surface and flag whatever wasn't there.
+
+**Design change: from "diff vs last frame" to "diff vs calibrated background".**
+- Each zone stores `calib_frame_id`: the cleared surface, captured with **Calibrate** on the Setup page (the next still frame after you press it). After a restart with no calibration, the first clean frame becomes the background. A frame Claude calls `blocked` (a hand in the way) is never used as the background.
+- Cheap gate first: 96×72 grayscale pixel diff against the last frame the LLM checked. Measured on cam 2: quiet frames 0.000–0.002 changed, lighter removal 0.03, so the threshold drops from 3% to **1%**. Below it, no LLM call.
+- Above it, one question: *"Image 1 = BACKGROUND, image 2 = NOW: list every object in NOW that isn't part of the background."* The answer **is** the zone's state. `item_added` / `item_removed` are computed in code by comparing it with the previous answer. This makes the result stateless and self-correcting: one wrong answer is fixed by the next call instead of accumulating as a phantom "removed" item.
+- Naming stays open ("any loose object someone could pick up, not furniture or the surface"). Standard names grew to 53 with college-desk items (pen, pencil, highlighter, marker, eraser, notebook, textbook, paper, sticky notes, folder, binder, stapler, scissors, tape, ruler, usb drive, cable, mouse, calculator, can, snack, hand sanitizer, tissues…) plus aliases ("pens" → pen, "post-its" → sticky notes).
+- **New take-with option "★ anything new"** (now the default; existing zones were migrated to it): on departure, *every* object on the surface that wasn't in the calibration triggers the forgotten-item alert ("You left your lighter and pen on the desk!"). Specific items (keys, wallet…) still work for zones where you only care about some things.
+
+**Tests:**
+- Real Claude, cam 2 frames: background = empty, now = lighter → `['lighter']`; empty vs empty → `[]`; background with lighter vs now empty → `[]` (things in the background are never "new").
+- **Live bug, fixed:** first calibration attempt on all 3 cams came back `blocked`. cam 2 sits a few cm above the desk with a paper towel filling a corner; the blocked rule said "hand, arm, body *or other large object*", and this close up every object is large. Now only part of a person counts as blocked; everything else is background or a new object. Same frame then: `blocked: false`.
+- Rules: harness all pass. New check: `anything` zone with [lighter, pen] → one alert naming both; zone with take-with [keys] and only a pen → no alert; cooldown holds.

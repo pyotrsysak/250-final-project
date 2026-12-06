@@ -42,6 +42,7 @@ _ADDED_COLUMNS = [
     ("cameras", "sent", "INTEGER DEFAULT 0"),
     ("cameras", "uptime", "INTEGER"),
     ("cameras", "heap", "INTEGER"),
+    ("zones", "calib_frame_id", "INTEGER"),   # the calibrated (empty) background frame of the zone
 ]
 
 
@@ -50,6 +51,9 @@ def _migrate(conn):
         existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if col not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            if (table, col) == ("zones", "calib_frame_id"):
+                # Switching to the calibration model: existing zones alert on anything new by default
+                conn.execute("""UPDATE zones SET take_with_items='["anything"]'""")
     conn.commit()
 
 

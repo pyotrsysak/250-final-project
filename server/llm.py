@@ -2,14 +2,13 @@
 
 """Vision LLM abstraction — item recognition in zone crops.
 
-YOLO (COCO) can't see small personal items (keys, wallet, AirPods case, charger), so for those
-we ask a vision LLM. Cost control: it is only called when a zone *visibly changed* versus its
-clean baseline on a settled frame (see zones.py), never per frame.
-
-Two calls:
-  compare_zone_crops(before, after, known_items) → {"blocked": bool, "added": [...], "removed": [...], "present": [...]}
-  list_zone_items(crop)                          → {"blocked": bool, "present": [...]}   (first inventory)
-"blocked" = a hand/arm/body covers the zone → caller ignores the frame and keeps its clean baseline.
+Calibration model: each camera has a calibrated BACKGROUND picture (taken with the surface cleared).
+Whenever the picture visibly changes (cheap pixel diff in zones.py), we ask:
+  new_objects(background, now, known) → {"blocked": bool, "present": [every object in NOW not in BACKGROUND]}
+zones.py then derives added/removed by comparing with the previous answer. Any object counts, not
+just a fixed list. At calibration time:
+  list_zone_items(crop)               → {"blocked": bool, "present": [...]}   (just checks nothing's in the way)
+"blocked" = a hand/arm/body covers the area → caller ignores the frame.
 
 Both return None on any failure; callers then keep the old baseline/state and retry on the next
 settled frame instead of logging bogus events.
@@ -39,11 +38,15 @@ OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-4o-mini')
 
 # Standard names (preferred by the LLM, offered as take-with chips). Not a hard limit.
 ITEM_VOCABULARY = [
-    "keys", "wallet", "airpods case", "charger", "phone",
-    "laptop", "water bottle", "glasses", "sunglasses", "watch",
-    "backpack", "bag", "umbrella", "headphones", "book", "notebook",
-    "pen", "medication", "id card", "badge", "lighter", "vape",
-    "lip balm", "earbuds", "remote", "mug", "cup", "tablet", "hat", "cards",
+    # carry-with
+    "keys", "wallet", "phone", "airpods case", "earbuds", "headphones", "charger", "id card", "badge",
+    "cards", "cash", "glasses", "sunglasses", "watch", "medication", "lip balm", "lighter", "vape",
+    "backpack", "bag", "umbrella", "hat",
+    # college desk
+    "laptop", "tablet", "mouse", "calculator", "pen", "pencil", "highlighter", "marker", "eraser",
+    "notebook", "textbook", "book", "paper", "sticky notes", "folder", "binder", "stapler", "scissors",
+    "tape", "ruler", "usb drive", "cable", "remote", "water bottle", "mug", "cup", "can", "snack",
+    "hand sanitizer", "tissues", "lotion",
 ]
 # Common synonyms → standard name, so alerts/take-with matching stay consistent
 ALIASES = {
@@ -54,18 +57,14 @@ ALIASES = {
     "eyeglasses": "glasses", "spectacles": "glasses", "bottle": "water bottle",
     "pills": "medication", "pill bottle": "medication", "medicine": "medication",
     "credit card": "cards", "card": "cards", "cigarette lighter": "lighter",
+    "pens": "pen", "pencils": "pencil", "papers": "paper", "sheet of paper": "paper", "post-it notes": "sticky notes",
+    "post-its": "sticky notes", "flash drive": "usb drive", "thumb drive": "usb drive", "computer mouse": "mouse",
+    "soda can": "can", "coffee mug": "mug", "notepad": "notebook",
 }
 
 _item_list = {"type": "array", "items": {"type": "string"}}
 # "blocked": a hand/arm/body is covering the area → the caller ignores this frame (occlusion check;
 # far better at hands seen from above than YOLO's "person" class).
-COMPARE_SCHEMA = {
-    "type": "object",
-    "properties": {"blocked": {"type": "boolean"},
-                   "added": _item_list, "removed": _item_list, "present": _item_list},
-    "required": ["blocked", "added", "removed", "present"],
-    "additionalProperties": False,
-}
 LIST_SCHEMA = {
     "type": "object",
     "properties": {"blocked": {"type": "boolean"}, "present": _item_list},
@@ -77,22 +76,25 @@ HINT_TEXT = """
 Hint from a basic object detector that is often wrong on these images (treat it with a grain of salt:
 use it only as a pointer to look more carefully, and report only what you can see yourself): {hints}."""
 
-BLOCKED_RULE = """Set "blocked" to true if a hand, arm, body or other large object is covering part of the area in the
-image you are judging, so you can't reliably tell which items are there; otherwise false."""
+BLOCKED_RULE = """Set "blocked" to true only if part of a PERSON (hand, arm, body) is in the image you are judging,
+covering the area; otherwise false. The camera sits very close to the surface, so ordinary objects can look large
+and fill part of the picture: they are never "blocked", they are either part of the scene or objects to report."""
 
-NAMING = """Report portable personal items: things a person could carry or leave behind (keys, wallet, phone,
-lighter, charger, ...). Not furniture, surfaces, walls, paper towels or packaging. Name each item with a short,
-generic, lowercase name of 1-2 words, using one of these standard names when it fits: {vocab}."""
+NAMING = """Any loose object counts (anything someone could pick up and move: pens, pencils, keys, cups, papers,
+chargers, ...), not only the ones listed. Not furniture, fixtures, walls or the surface itself. Name each object
+with a short, generic, lowercase name of 1-2 words (one name per object; several pens = "pen"), using one of
+these standard names when it fits: {vocab}."""
 
-COMPARE_PROMPT = """These are two pictures of the same "{zone}" area in a home, taken by a fixed low-resolution security camera.
-Image 1 is BEFORE (last clean view). Image 2 is AFTER (now).
-Items previously recorded in this area: {known}. Use exactly these names again for the same items.
+NEW_OBJECTS_PROMPT = """Two pictures of the same "{zone}" area in a home, from the same fixed low-resolution camera.
+Image 1 is the calibrated BACKGROUND: how the area normally looks. Image 2 is NOW.
 
-Which items were added, which were removed, and which are present in AFTER?
-Small items matter most (keys, wallet, AirPods case, charger cable/brick). Ignore lighting changes, shadows and
-small shifts of an item that stayed. Only report an item when you can actually see it; when unsure, leave it out.
+List every object in NOW that is not part of the BACKGROUND, i.e. anything that was placed there since.
+Objects that are also in the BACKGROUND are not new, even if lit differently or shifted slightly: leave them out.
+Ignore lighting changes, shadows and image noise.
+Objects reported last time: {known}. If the same object is still there, use exactly the same name.
+Only report what you can actually see; when unsure, leave it out.
 """ + NAMING + """
-""" + BLOCKED_RULE.replace("the image you are judging", "AFTER")
+""" + BLOCKED_RULE.replace("the image you are judging", "NOW")
 
 LIST_PROMPT = """This is a picture of the "{zone}" area in a home, taken by a fixed low-resolution security camera.
 Which items are visible? Small items matter most (keys, wallet, AirPods case, charger cable/brick).
@@ -120,11 +122,12 @@ def _with_hints(prompt, hints):
     return prompt + (HINT_TEXT.format(hints=", ".join(hints)) if hints else "")
 
 
-def compare_zone_crops(before, after, known_items=(), zone_name="zone", hints=()):
-    """before/after: JPEG bytes, path, or PIL image of the same zone. Returns dict or None."""
-    prompt = _with_hints(COMPARE_PROMPT.format(zone=zone_name, known=", ".join(known_items) or "none",
-                                               vocab=", ".join(ITEM_VOCABULARY)), hints)
-    return _call(prompt, [_jpeg_bytes(before), _jpeg_bytes(after)], COMPARE_SCHEMA, "compare")
+def new_objects(background, now, known_items=(), zone_name="zone", hints=()):
+    """background/now: JPEG bytes, path or PIL image of the same view.
+    Returns {"blocked": bool, "present": [objects in NOW not in BACKGROUND]} or None."""
+    prompt = _with_hints(NEW_OBJECTS_PROMPT.format(zone=zone_name, known=", ".join(known_items) or "none",
+                                                   vocab=", ".join(ITEM_VOCABULARY)), hints)
+    return _call(prompt, [_jpeg_bytes(background), _jpeg_bytes(now)], LIST_SCHEMA, "new_objects")
 
 
 def list_zone_items(crop, zone_name="zone", hints=()):

@@ -368,12 +368,13 @@ def api_live():
                 "inference_ms": yolo.get('inference_ms'),
             }
         zones = []
-        for z in db.execute("SELECT id, name, preset, x, y, w, h, take_with_items FROM zones WHERE cam_id=?",
+        for z in db.execute("SELECT id, name, preset, x, y, w, h, take_with_items, calib_frame_id FROM zones WHERE cam_id=?",
                             (cam['id'],)).fetchall():
             z = dict(z)
             st = db.execute("SELECT items FROM zone_states WHERE zone_id=? ORDER BY ts DESC LIMIT 1",
                             (z['id'],)).fetchone()
             z['items'] = json.loads(st['items']) if st else []
+            z['calibrated'] = z.pop('calib_frame_id') is not None
             zones.append(z)
         frames_1m = db.execute(
             "SELECT COUNT(*) FROM frames WHERE cam_id=? AND ts > ?", (cam['id'], now - 60)).fetchone()[0]

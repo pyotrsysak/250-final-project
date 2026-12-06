@@ -18,6 +18,9 @@
         .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
         .chip { font-size: 12px; padding: 3px 9px; border-radius: 12px; border: 1px solid #0f3460; color: #9ab; cursor: pointer; background: #0a0a1a; }
         .chip.on { background: #2d6a4f; border-color: #2d6a4f; color: #d8f3dc; }
+        .chip.any { font-weight: 600; }
+        .calib { font-size: 12px; margin-bottom: 10px; color: #95d5b2; }
+        .calib.no { color: #ffd43b; }
         .sees { font-size: 13px; color: #bbb; margin-bottom: 10px; }
         .sees b { color: #ffd43b; font-weight: 600; }
         .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -29,7 +32,7 @@
 </head>
 <body>
     <h1>Did I Forget It?</h1>
-    <p class="subtitle">Setup — name what each camera watches and pick what you must take with you</p>
+    <p class="subtitle">Setup — clear each surface and calibrate, name it, and pick what you must take with you</p>
     <nav>
         <a href="/">Live</a>
         <a href="/zones" class="active">Setup</a>
@@ -38,7 +41,7 @@
     </nav>
 
     <div class="row" style="margin-bottom:14px">
-        <button class="ghost" onclick="recal(null)">Recalibrate all cameras</button>
+        <button class="ghost" onclick="recal(null)">Calibrate all cameras</button>
         <span class="msg" id="allmsg"></span>
     </div>
     <div class="setup" id="setup"><p class="empty">Loading…</p></div>
@@ -61,16 +64,19 @@
                     <h3><span>${esc(cam.name)}${z.preset ? ' · preset ' + z.preset : ''}</span>
                         <span class="${cam.online ? 'online' : 'offline'}">${cam.online ? 'online' : 'offline'}</span></h3>
                     ${f ? `<img src="${f.url}">` : '<div class="noimg">No frame yet</div>'}
-                    <div class="sees">Claude sees: <b>${esc(z.items.join(', ') || 'nothing yet')}</b></div>
+                    <div class="calib ${z.calibrated ? '' : 'no'}">${z.calibrated
+                        ? '✓ Calibrated: anything not in the empty background gets flagged'
+                        : '⚠ Not calibrated yet: clear the surface; the next still frame becomes the background'}</div>
+                    <div class="sees">New since calibration: <b>${esc(z.items.join(', ') || 'nothing')}</b></div>
                     <label>What is this camera watching?</label>
                     <input type="text" value="${esc(d.name)}" maxlength="40" placeholder="e.g. desk, nightstand, door tray"
                            oninput="draft[${z.id}].name = this.value">
                     <label>Alert me if I leave without:</label>
-                    <div class="chips">${[...new Set([...z.items, ...d.items, ...VOCAB])].map(i => `<span class="chip ${d.items.has(i) ? 'on' : ''}"
-                        data-zone="${z.id}" data-item="${esc(i)}" onclick="toggle(this)">${esc(i)}</span>`).join('')}</div>
+                    <div class="chips">${[...new Set(['anything', ...z.items, ...d.items, ...VOCAB])].map(i => `<span class="chip ${d.items.has(i) ? 'on' : ''} ${i === 'anything' ? 'any' : ''}"
+                        data-zone="${z.id}" data-item="${esc(i)}" onclick="toggle(this)">${i === 'anything' ? '★ anything new' : esc(i)}</span>`).join('')}</div>
                     <div class="row">
                         <button class="act" onclick="save(${z.id})">Save</button>
-                        <button class="ghost" onclick="recal(${z.id})">Recalibrate</button>
+                        <button class="ghost" onclick="recal(${z.id})">Calibrate</button>
                         <span class="msg" id="msg${z.id}"></span>
                     </div>
                 </div>`);
@@ -93,11 +99,11 @@
     }
 
     async function recal(id) {
-        if (!confirm(id ? "Forget this camera's reference picture? The next still frame becomes the new one."
-                        : 'Recalibrate all cameras?')) return;
+        if (!confirm('Clear the surface first! The next still frame becomes the empty background; ' +
+                     'anything that shows up later and is not in it gets flagged.')) return;
         await fetch('/api/recalibrate', {method: 'POST', headers: {'Content-Type': 'application/json'},
             body: JSON.stringify(id ? {zone_id: id} : {})});
-        document.getElementById(id ? 'msg' + id : 'allmsg').textContent = 'Recalibrated ✓';
+        document.getElementById(id ? 'msg' + id : 'allmsg').textContent = 'Calibrating on the next frame…';
     }
 
     load();

@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS zones (
     w REAL NOT NULL,
     h REAL NOT NULL,
     take_with_items TEXT DEFAULT '[]',
+    calib_frame_id INTEGER,              -- calibrated background frame (everything not in it is "new")
     FOREIGN KEY (cam_id) REFERENCES cameras(id)
 );
 
