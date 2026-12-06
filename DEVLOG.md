@@ -243,3 +243,15 @@ in < 2 s, both via `mosquitto_pub` and the dashboard button.
 **Events page rewritten:** local date + time, readable labels (Added / Removed / Left home / Back home / Intrusion…), where it happened by camera name (never "zone 3"), a thumbnail of the frame, 📲 if it was pushed to Telegram, filter by type and item, auto-refresh. "Zone" wording removed from Telegram replies and the dashboard too: from the user's point of view a camera *is* the area it watches.
 
 **Also caught by the harness before it went live:** the calibration-cache code used `calib["id"]`, but the row's key is `frame_id`: the zone worker would have crashed on every frame.
+
+## [both] Full away-mode test passed live (Dec 6, 2026, ~2:05 PM)
+
+cam 2 watching only the lighter (cup and spoon also on the desk):
+- **Set away** at 14:02:34 → "📸 You left your lighter on the cam2!" delivered to Telegram in 1.3 s.
+- Lighter pushed to the edge of the frame: Claude kept reporting it, correctly (a sliver was still visible).
+- Lighter picked up → "⚠️ Lighter was removed from the cam2 while you're away" delivered. Notable: that removal changed only **0.1%** of pixels vs the last checked frame (the sliver at the edge), far below the 1% gate. It was caught by the **confirmation look**, not the pixel gate. Without it, this removal would have been missed.
+- The cup had been removed earlier (at home): logged, no push (not a watched item).
+
+**Bug: stale alert from an offline camera.** The same departure also sent "You left your hair tie on the cam3!": cam 3 had been unplugged since the night before, and the check used its last known state. Fix: the forgotten-item check skips cameras that are offline (not heard from in 30 s).
+
+**Dashboard:** the away/home pills and the Set away / I'm home button now work on every tab (they only worked on Live).

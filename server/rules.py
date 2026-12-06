@@ -271,7 +271,12 @@ def check_forgotten_items(t0=None):
     alerted = []
     db = get_db()
     zones = [dict(z) for z in db.execute("SELECT * FROM zones").fetchall()]
+    online = _online_cams()
     for zone in zones:
+        if zone['cam_id'] not in online:
+            # Its last known view could be hours old (cam unplugged overnight): never alert on stale data
+            log.info(f"[rules] Forgotten-item check: skipping '{zone['name']}' (camera {zone['cam_id']} offline)")
+            continue
         take_with = json.loads(zone['take_with_items'] or '[]')
         state = db.execute("SELECT * FROM zone_states WHERE zone_id=? ORDER BY ts DESC LIMIT 1",
                            (zone['id'],)).fetchone()
