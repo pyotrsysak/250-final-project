@@ -146,6 +146,36 @@ def history_page():
     return render_template('history.html', page='history')
 
 
+@app.route('/items')
+def items_page():
+    """Every item the cameras have seen: where it is now, or when it was taken; its timeline."""
+    return render_template('items.html', page='items')
+
+
+@app.route('/api/items')
+def api_items():
+    from server import items
+    return jsonify(items.all_items())
+
+
+@app.route('/api/items/<path:item>/timeline')
+def api_item_timeline(item):
+    from server import items
+    return jsonify(items.timeline(item))
+
+
+@app.route('/api/core_items', methods=['GET', 'PUT'])
+def api_core_items():
+    """Core items: every camera reminds you about these when you leave (server/items.py)."""
+    from server import items
+    if request.method == 'PUT':
+        data = request.get_json(force=True) or {}
+        if not isinstance(data.get('items'), list):
+            return jsonify({"error": "send {\"items\": [...]}"}), 400
+        return jsonify({"core": items.set_core(data['items'])})
+    return jsonify({"core": items.get_core()})
+
+
 @app.route('/stats')
 def stats_page():
     """System numbers (bandwidth filtering, Claude/alert latency, accuracy trials): for the write-up."""
@@ -499,8 +529,9 @@ def api_live():
             "zones": zones,
         })
     db.close()
+    from server import items as items_mod
     return jsonify({"server_ts": now, "away": rules.is_away(), "presence": rules.status(),
-                    "queue_depth": pipeline.queue_depth(),
+                    "queue_depth": pipeline.queue_depth(), "core_items": items_mod.get_core(),
                     "zones_queue": zones_mod.queue_depth(), "cameras": out})
 
 

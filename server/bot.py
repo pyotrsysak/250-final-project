@@ -26,13 +26,16 @@ HELP = """Did I Forget It? 🏠
 
 /status — cameras, away mode, battery
 /snap [camera] — fresh photo (e.g. /snap 2, /snap desk, or /snap for all)
-/where <item> — where did I last see it?
+/where <item> — where is it / where was it last seen?
 /history <item> — recent events for an item
 /sethome — set home (then send your location)
 /away, /home — toggle away mode by hand
 /battery — laptop battery
 /recalibrate — re-learn the empty background (clear the surfaces first!)
 /testalert — send a test push alert
+
+💬 Or just ask: "where are my keys?", "is my calculator on the desk?",
+"did I take my wallet?", "what's on the desk?"
 
 📍 Automatic departure: share your Live Location with me once
 (📎 → Location → Share My Live Location → until I turn it off).
@@ -199,38 +202,15 @@ async def cmd_snap(update, context):
 
 @guarded
 async def cmd_where(update, context):
+    """/where keys: same answer as asking "where are my keys?" (log first, fresh look before "no")."""
     if not context.args:
-        await update.message.reply_text("Usage: /where <item>   e.g. /where keys")
+        await update.message.reply_text("Usage: /where <item>   e.g. /where keys\n(or just ask: where are my keys?)")
         return
-    item = " ".join(context.args).lower()
+    from server import items
     db = _db()
-    # Latest state of each zone; report the ones that currently contain the item
-    rows = db.execute("""
-        SELECT z.*, s.items, s.ts AS state_ts, s.frame_id
-        FROM zones z JOIN zone_states s ON s.id = (
-            SELECT id FROM zone_states WHERE zone_id = z.id ORDER BY ts DESC LIMIT 1)
-    """).fetchall()
-    hits = [dict(r) for r in rows if any(item in i.lower() for i in json.loads(r["items"]))]
-    last_ev = db.execute("SELECT e.*, z.name AS zone_name FROM events e LEFT JOIN zones z ON z.id=e.zone_id "
-                         "WHERE lower(e.item) LIKE ? ORDER BY e.ts DESC LIMIT 1", (f"%{item}%",)).fetchone()
+    item = items.resolve(" ".join(context.args), db)
     db.close()
-
-    if not hits:
-        msg = f"I don't see {item} on any camera right now."
-        if last_ev:
-            msg += f"\nLast event: {last_ev['type']} on {last_ev['zone_name'] or '?'} {_ago(last_ev['ts'])}."
-        await update.message.reply_text(msg)
-        return
-    from server.annotate import annotate
-    for z in hits:
-        db = _db()
-        frame = db.execute("SELECT path FROM frames WHERE id=?", (z["frame_id"],)).fetchone()
-        db.close()
-        caption = f"🔎 {item} → {z['name']} (as of {_ago(z['state_ts'])})"
-        if frame:
-            await update.message.reply_photo(annotate(frame["path"], zones=[z], crop_zone=z), caption=caption)
-        else:
-            await update.message.reply_text(caption)
+    await _answer_item(update, "where", item, None)
 
 
 @guarded
@@ -351,10 +331,236 @@ async def cmd_testalert(update, context):
     await update.message.reply_text("Queued a test alert to everyone on the allowlist.")
 
 
+# ------------------------------------------------------------------ questions ("where are my keys?")
+# Claude only routes the question (intent / item / camera); every answer below comes from SQLite
+# (server/items.py) or, before saying "no", from a fresh photo + llm.look_for.
+EXAMPLES = """Ask me things like:
+• where are my keys?
+• is my calculator on the desk?
+• did I leave my wallet at home?
+• did I take my wallet? / when did I take my meds?
+• what's on the desk?"""
+
+
+def _when(ts):
+    """'3:29 PM' today, 'yesterday 3:29 PM', 'Sat 3:29 PM' (within a week), else 'Dec 1 3:29 PM'."""
+    if not ts:
+        return "?"
+    d, now = time.localtime(ts), time.localtime()
+    t = time.strftime("%-I:%M %p", d)
+    day = lambda x: time.strftime("%Y-%m-%d", x)
+    if day(d) == day(now):
+        return t
+    if day(d) == day(time.localtime(time.time() - 86400)):
+        return f"yesterday {t}"
+    return time.strftime("%a " if time.time() - ts < 6 * 86400 else "%b %-d ", d) + t
+
+
+def _plural(item):
+    return item.endswith("s") and not item.endswith("ss")      # keys, glasses, cards, earbuds
+
+
+def _is(item):
+    return "are" if _plural(item) else "is"
+
+
+def _was(item):
+    return "were" if _plural(item) else "was"
+
+
+def _a(item):
+    """'a pen' / 'an id card' / 'keys' (never 'a keys')."""
+    return "" if _plural(item) else ("an " if item[:1] in "aeiou" else "a ")
+
+
+def _img(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except (OSError, TypeError):
+        return None
+
+
+async def _send(update, text, photo_path=None):
+    photo = _img(photo_path) if photo_path else None
+    if photo:
+        await update.message.reply_photo(photo, caption=text[:1024])
+    else:
+        await update.message.reply_text(text)
+
+
+def _match_camera(name, cams):
+    """Claude's camera field ('desk', 'desk (camera 3)', 'camera 3') → a cameras() entry or None."""
+    import re
+    n = re.sub(r"\s*\(.*\)", "", (name or "").lower()).strip()
+    if not n:
+        return None
+    for c in cams:
+        if c["name"].lower() == n:
+            return c
+    digits = n.replace("camera", "").replace("cam", "").strip()
+    if digits.isdigit():
+        return next((c for c in cams if c["cam_id"] == int(digits)), None)
+    return next((c for c in cams if n in c["name"].lower() or c["name"].lower() in n), None)
+
+
+async def _fresh_looks(item, targets):
+    """Snap each online target camera, then ask Claude whether the item is in the new photo.
+    Returns [(camera, photo_path or None, {"present", "where"} or None)]."""
+    from server import mqtt_bridge, pipeline, llm
+    t0 = time.time()
+    for c in targets:
+        mqtt_bridge.send_cam_command(c["cam_id"], {"snap": True})
+
+    async def one(c):
+        f = await asyncio.to_thread(pipeline.wait_for_frame, c["cam_id"], t0, None, SNAP_TIMEOUT_S)
+        path = f["path"] if f else None
+        if not path:                                   # no answer: use its latest frame if it's recent
+            row = _latest_frame_row(c["cam_id"])
+            path = row["path"] if row and time.time() - row["ts"] < 30 else None
+        if not path:
+            return c, None, None
+        return c, path, await asyncio.to_thread(llm.look_for, path, item, c["name"])
+
+    return await asyncio.gather(*(one(c) for c in targets))
+
+
+async def _answer_item(update, intent, item, cam):
+    """One item question → reply (text + photo). intent: where / is_on / taken / brought."""
+    from server import items
+    db = _db()
+    st = items.status(item, db)
+    cams = items.cameras(db)
+    removed = items.recent(db, item, "item_removed", 3)
+    added = items.recent(db, item, "item_added", 3)
+    db.close()
+    P = items.place
+    here = [h for h in st["here"] if cam is None or h["zone_id"] == cam["zone_id"]]
+    here_live = [h for h in here if h["online"]]
+
+    if intent == "taken":
+        if here_live:
+            h = here_live[0]
+            await _send(update, f"No, your {item} {_is(item)} still on {P(h['name'])} (there since {_when(h['since'])}).", h["frame_path"])
+        elif removed:
+            r = removed[0]
+            before = "; ".join(f"{_when(x['ts'])} from {P(x['where_name'] or '?')}" for x in removed[1:])
+            ls = st["last_seen"]
+            await _send(update, f"Yes, your {item} {_was(item)} taken from {P(r['where_name'] or '?')} at {_when(r['ts'])}."
+                        + (f"\nBefore that: {before}." if before else ""), ls["path"] if ls else None)
+        else:
+            await _send(update, f"I haven't seen your {item} being taken from any camera."
+                        if st["ever_seen"] else f"I've never seen {_a(item)}{item} on any camera.")
+        return
+
+    if intent == "brought":
+        if added:
+            a = added[0]
+            more = "; ".join(f"{_when(x['ts'])} on {P(x['where_name'] or '?')}" for x in added[1:])
+            still = (f" {'They are' if _plural(item) else 'It is'} still there." if any(h["name"] == a["where_name"] for h in here_live) else "")
+            await _send(update, f"Your {item} {_was(item)} put on {P(a['where_name'] or '?')} at {_when(a['ts'])}.{still}"
+                        + (f"\nBefore that: {more}." if more else ""),
+                        here_live[0]["frame_path"] if here_live else None)
+        else:
+            await _send(update, f"I've never seen {_a(item)}{item} put down on any camera.")
+        return
+
+    # where / is_on: answer from the log when it lists the item…
+    if here_live:
+        for h in here_live:
+            text = (f"✅ Yes, your {item} {_is(item)} on {P(h['name'])}" if intent == "is_on" else f"📍 Your {item} {_is(item)} on {P(h['name'])}")
+            await _send(update, f"{text} (there since {_when(h['since'])}).", h["frame_path"])
+        return
+
+    # …otherwise take a fresh look before saying "no" (it may have been named differently, or missed)
+    targets = [c for c in ([cam] if cam else cams) if c["online"]]
+    looks = []
+    if targets:
+        await update.message.reply_text(f"🔎 My log doesn't show your {item} on {P(cam['name']) if cam else 'any camera'} right now. "
+                                        f"Taking a fresh look…")
+        await update.message.reply_chat_action("upload_photo")
+        looks = await _fresh_looks(item, targets)
+    found = [(c, path, r) for c, path, r in looks if r and r["present"]]
+    if found:
+        for c, path, r in found:
+            where = f" ({r['where']})" if r["where"] else ""
+            await _send(update, f"✅ Yes, just checked: your {item} {_is(item)} on {P(c['name'])}{where}.", path)
+        return
+
+    lines, photo = [], None
+    looked = [c for c, path, r in looks if r is not None]
+    if cam and not cam["online"]:
+        lines.append(f"⚠️ The camera on {P(cam['name'])} is offline (last heard {_when(cam['last_seen'])}), so I can't look now.")
+    elif cam:
+        lines.append(f"❌ No, I don't see your {item} on {P(cam['name'])} (just took a fresh look).")
+        photo = next((path for c, path, r in looks if path), None)
+    elif looked:
+        lines.append(f"❌ I don't see your {item} on any camera (just checked {', '.join(P(c['name']) for c in looked)}).")
+    else:
+        lines.append(f"❌ Your {item} isn't on any camera I can see right now (no camera answered).")
+    for h in here:                                     # listed on the asked camera, but it's offline
+        lines.append(f"📍 {'They were' if _plural(item) else 'It was'} on {P(h['name'])} when that camera went offline ({_when(h['last_seen'])}).")
+        photo = photo or h["frame_path"]
+    elsewhere = [h for h in st["here"] if h not in here]
+    for h in elsewhere:                                # asked about the desk, but it's on another camera
+        lines.append(f"📍 But {'they are' if _plural(item) else 'it is'} on {P(h['name'])} (since {_when(h['since'])}"
+                     + ("" if h["online"] else ", camera offline now") + ").")
+        photo = photo or h["frame_path"]
+    if not here and not elsewhere:
+        ls = st["last_seen"]
+        if removed:
+            lines.append(f"Last seen on {P(removed[0]['where_name'] or '?')}: taken at {_when(removed[0]['ts'])}.")
+        elif ls:
+            lines.append(f"Last seen on {P(ls['where_name'])} at {_when(ls['ts'])}.")
+        elif not st["ever_seen"]:
+            lines.append(f"I've never seen {_a(item)}{item} on any camera.")
+        if ls:
+            photo = photo or ls["path"]
+    await _send(update, "\n".join(lines), photo)
+
+
+async def _answer_what_on(update, cam, cams):
+    from server import items
+    core = set(items.get_core())
+    P = items.place
+    for c in ([cam] if cam else cams):
+        if not c["online"] and not cam:
+            continue                                   # "what did I leave behind?" → live cameras only
+        names = [("🔔 " if i in core else "") + i for i in c["items"]]
+        text = (f"On {P(c['name'])} now: {', '.join(names)}." if names else f"Nothing on {P(c['name'])} right now.")
+        if not c["online"]:
+            text += f"\n⚠️ Camera offline: this is from {_when(c['state_ts'])}."
+        await _send(update, text, c["frame_path"])
+    if not cam and not any(c["online"] for c in cams):
+        await update.message.reply_text("No camera is online right now.")
+
+
 @guarded
 async def on_text(update, context):
-    # Free-text questions ("is my charger on the desk?") come in M8.
-    await update.message.reply_text("Free-text questions are coming soon. For now:\n\n" + HELP)
+    """Free-text question → Claude routes it (intent, items, camera) → answered from the log."""
+    from server import items, llm
+    text = (update.message.text or "").strip()
+    db = _db()
+    cams = items.cameras(db)
+    known = items.known_items(db)[:80]
+    db.close()
+    await update.message.reply_chat_action("typing")
+    q = await asyncio.to_thread(llm.parse_question, text, [f"{c['name']} (camera {c['cam_id']})" for c in cams], known)
+    if not q:
+        await update.message.reply_text("Sorry, I couldn't read that one (Claude didn't answer). " + EXAMPLES)
+        return
+    cam = _match_camera(q["camera"], cams)
+    log.info(f"[bot] question {text!r} → {q} (camera: {cam['name'] if cam else 'any'})")
+    if q["intent"] == "what_on":
+        await _answer_what_on(update, cam, cams)
+    elif q["intent"] == "other" or not q["items"]:
+        await update.message.reply_text("I only know about things on the cameras. " + EXAMPLES)
+    else:
+        db = _db()
+        names = list(dict.fromkeys(items.resolve(i, db) for i in q["items"]))[:3]
+        db.close()
+        for item in names:
+            await _answer_item(update, q["intent"], item, cam)
 
 
 # ------------------------------------------------------------------ startup

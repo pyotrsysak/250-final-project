@@ -14,8 +14,9 @@ away, a watched item disappearing or motion is also pushed. Everything is logged
 - **3× ESP32-S3-CAM (OV3660):** capture, on-device change detection, HTTP upload, MQTT status/commands.
 - **Laptop server (Python):** Flask on port 8000, YOLOv8n worker, per-camera detection worker, rules engine,
   SQLite, Telegram bot, Mosquitto broker on port 1883, laptop battery as a virtual sensor (psutil).
-- **Web dashboard (Flask + plain HTML/JS, polling):** Home (a card per camera: latest photo, what's on the
-  surface now, what it reminds you about, rename / pick items / calibrate; live activity feed), History
+- **Web dashboard (Flask + plain HTML/JS, polling):** Home (core items; a card per camera: latest photo,
+  what's on the surface now, what it reminds you about, rename / pick items / calibrate; live activity feed),
+  Items (each item: where it is now or when it was taken, with its brought/taken timeline), History
   (timeline by day with photos and filters), Stats (the numbers below, live). An "I'm leaving" button on every page.
 - **Cloud:** Claude vision API, Telegram Bot API. **Phone:** alerts, queries, live location; its hotspot is the demo network.
 
@@ -41,10 +42,15 @@ status heartbeats are small and many-to-one, which suits pub/sub; MQTT's retaine
 4. **Confirmation look.** ~10 s after each change, Claude checks one still frame again even if nothing moved,
    so a wrong first answer (often taken as the hand leaves) is corrected.
 5. **Rules engine.** Departure → away mode → wait for workers to go idle → forgotten-item check per camera
-   (watched items, or "anything new") → one alert per camera with its photo. While away: removal of a watched
+   (core items such as wallet / keys / ID on every camera, plus that camera's extras, or "anything new") →
+   one alert per camera with its photo, each item once per departure. While away: removal of a watched
    item, motion (intrusion), unplugged/low battery. 30 s grace after a manual away, 5 min cooldown per
-   (type, camera, item), offline cameras skipped.
-6. **Location geofence.** Telegram live-location updates → distance to home; leave at > 150 m, return at
+   (type, camera, item) for those, offline cameras skipped.
+6. **Questions from anywhere.** A Telegram message ("is my calculator on the desk?") goes to Claude text-only,
+   which returns {intent, items, camera}. The answer is built from SQLite (current camera states, added /
+   removed events). If the log says "not there", the bot snaps that camera over MQTT and asks Claude about
+   the fresh photo before answering "no".
+7. **Location geofence.** Telegram live-location updates → distance to home; leave at > 150 m, return at
    < 100 m (hysteresis), crossings only, fixes worse than ±100 m ignored, all sharers must be out.
 
 ## Key design choices
@@ -56,6 +62,10 @@ status heartbeats are small and many-to-one, which suits pub/sub; MQTT's retaine
 - **Departure from phone location:** close-up cameras only ever see a hand, so "no person for 20 s" meant
   "nobody touching the desk".
 - **Rules, not the LLM, decide what is important:** alerts are deterministic, testable and rate-limited.
+- **Remind once per departure, not per 5 minutes:** a time cooldown silently swallowed a real reminder when
+  we left twice within 5 minutes; "already reminded this trip" is what the user actually means.
+- **The LLM routes questions, the database answers them:** Claude never invents where an item is; it only
+  parses the question. Answers quote logged state and times, and a "no" is checked with a fresh photo.
 - **Two worker threads:** 2–3 s LLM calls never delay person detection or the camera's HTTP reply.
 
 ## Measured results
@@ -91,6 +101,8 @@ status heartbeats are small and many-to-one, which suits pub/sub; MQTT's retaine
 - **State goes stale:** a moved camera kept its old calibration; an unplugged camera's last state caused an
   alert. Now: stale-calibration warning, offline cameras skipped.
 - **Compare against a reference, not just the last frame:** slow removals slipped past frame-to-frame diffs.
+- **Rate limits must match the user's intent:** a 5-minute alert cooldown hid a forgotten wallet on our
+  second departure; reminders are now once per item per departure.
 
 ## Block diagram to draw (by hand)
 - Boxes: Cam 1 / Cam 2 / Cam 3 (ESP32-S3: capture → change detection); Laptop server containing Flask

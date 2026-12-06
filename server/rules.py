@@ -9,8 +9,9 @@ while away, laptop unplugged / low battery while away.
 Intrusion = any camera reports MOTION (a start/during frame from its on-device change detection)
 while away. It doesn't depend on YOLO recognizing a person; a YOLO person box only makes the alert
 text more specific. Departure is usually triggered with /away or the dashboard button (that also
-runs the forgotten-item check); the automatic version below needs a camera that can see people. Each (type, zone/cam, item) alerts at most once
-per ALERT_COOLDOWN_SECONDS.
+runs the forgotten-item check); the automatic version below needs a camera that can see people.
+Forgotten-item reminders: once per item per departure (every time you leave). Other alerts: each
+(type, zone/cam, item) at most once per ALERT_COOLDOWN_SECONDS.
 
 Presence / departure — why it is NOT just "no person for N seconds":
   Cameras only send frames when something moves. Someone sitting still at the desk produces no
@@ -31,7 +32,6 @@ import threading
 
 from server.db import get_db
 
-ANY_ITEM = "anything"   # take-with wildcard (same value as zones.ANY_ITEM)
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +58,7 @@ _lock = threading.RLock()
 _away_mode = False
 _away_since = None
 _armed_at = None              # away-mode alerts (intrusion, item removed) only for frames after this
+_trip_reminded = set()        # (zone_id, item) already reminded about since the last departure
 _present = False              # someone has been seen since we last went away
 _last_person_seen = 0.0
 _all_clear_since = None       # when every online camera's latest view first became person-free
@@ -128,6 +129,7 @@ def go_away(reason="departure", t0=None, clear_for=None, extra=None):
         if _away_mode:
             return
         _away_mode, _away_since = True, t0
+        _trip_reminded.clear()      # every departure reminds again, even 2 min after the last one
         _armed_at = t0 + (MANUAL_AWAY_GRACE_S if reason == "manual" else 0)
         _present, _all_clear_since = False, None
     details = {"reason": reason, **(extra or {})}
@@ -165,17 +167,17 @@ def on_frame(frame, yolo):
 
 def on_item_removed(zone, item, frame, event_id):
     """Called by zones.py after logging item_removed. While away → someone took something.
-    Only for the zone's watched (take-with) items, or any item if it watches "anything": a cup
-    you don't care about disappearing isn't worth a push. (The event is logged either way.)"""
+    Only for items it reminds you about (core items + the camera's own list), or any item if it
+    watches "anything": a cup you don't care about disappearing isn't worth a push. (Logged either way.)"""
     with _lock:
         away, armed_at = _away_mode, _armed_at
     # Only frames captured after alerts were armed: an item the person took *as they left*
     # is processed slightly after departure, but its frame predates it.
     if not away or frame["ts"] <= armed_at:
         return
-    watched = zone.get("take_with_items") or "[]"
-    watched = json.loads(watched) if isinstance(watched, str) else watched
-    if ANY_ITEM not in watched and item not in watched:
+    from server import items as items_mod
+    anything, watched = items_mod.reminders_for(zone.get("take_with_items"), items_mod.get_core())
+    if not anything and item not in watched:
         log.info(f"[rules] {item} removed from {zone['name']} while away, not a watched item → no alert")
         return
     if _in_cooldown('item_removed', zone["id"], item):
@@ -260,8 +262,11 @@ def _after_departure(t0):
 
 
 def check_forgotten_items(t0=None):
-    """For each zone whose latest state still holds a take-with item → one alert per zone.
-    Take-with "anything" = any object on the surface that wasn't there at calibration.
+    """For each zone whose latest state still holds an item it reminds you about → one alert per zone.
+    Reminds about = core items (every camera) + the camera's own list; "anything" = any object on the
+    surface that wasn't there at calibration.
+    No 5-minute cooldown here (it silently swallowed a real reminder when we left twice in 4 minutes):
+    each departure reminds once per item; _trip_reminded only stops repeats within the same trip.
 
     Returns list of (zone_name, [items]) that were alerted.
     """
@@ -272,20 +277,24 @@ def check_forgotten_items(t0=None):
     db = get_db()
     zones = [dict(z) for z in db.execute("SELECT * FROM zones").fetchall()]
     online = _online_cams()
+    from server import items as items_mod
+    core = items_mod.get_core(db)
     for zone in zones:
         if zone['cam_id'] not in online:
             # Its last known view could be hours old (cam unplugged overnight): never alert on stale data
             log.info(f"[rules] Forgotten-item check: skipping '{zone['name']}' (camera {zone['cam_id']} offline)")
             continue
-        take_with = json.loads(zone['take_with_items'] or '[]')
+        anything, reminds = items_mod.reminders_for(zone['take_with_items'], core)
         state = db.execute("SELECT * FROM zone_states WHERE zone_id=? ORDER BY ts DESC LIMIT 1",
                            (zone['id'],)).fetchone()
-        if not take_with or not state:
+        if not state:
             continue
         items = json.loads(state['items'])
-        # "anything" (the default): every object that isn't part of the calibrated background counts
-        wanted = items if ANY_ITEM in take_with else [i for i in take_with if i in items]
-        left = [i for i in wanted if not _in_cooldown('forgotten_item', zone['id'], i)]
+        # "anything": every object that isn't part of the calibrated background counts
+        wanted = items if anything else [i for i in items if i in reminds]
+        with _lock:
+            left = [i for i in wanted if (zone['id'], i) not in _trip_reminded]
+            _trip_reminded.update((zone['id'], i) for i in left)
         if not left:
             continue
         # Photo: the zone's latest clean view (its baseline), cropped to the zone
@@ -294,7 +303,6 @@ def check_forgotten_items(t0=None):
             or db.execute("SELECT id, path FROM frames WHERE id=?", (state['frame_id'],)).fetchone()
         event_ids = []
         for item in left:
-            _set_cooldown('forgotten_item', zone['id'], item)
             event_ids.append(log_event('forgotten_item', zone_id=zone['id'], item=item,
                                        frame_id=frame['id'] if frame else None,
                                        details={"zone": zone['name']}))

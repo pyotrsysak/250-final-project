@@ -13,6 +13,11 @@ just a fixed list. At calibration time:
 Both return None on any failure; callers then keep the old baseline/state and retry on the next
 settled frame instead of logging bogus events.
 
+Telegram questions (bot.py) use two more calls, logged under "query_*" metrics so they don't mix
+with the detection numbers:
+  parse_question(text, cams, known)  → {"intent", "items", "camera"}   (text only; no answer, just routing)
+  look_for(photo, item, zone)        → {"present": bool, "where": str}  (a fresh look before saying "no")
+
 Provider is chosen by LLM_PROVIDER in .env ('anthropic' default, or 'openai').
 Anthropic path uses structured outputs: the API guarantees the reply is JSON matching SCHEMA.
 Item names are OPEN: Claude names any portable item it sees, using our standard names (ITEM_VOCABULARY)
@@ -103,6 +108,47 @@ Only report items you can actually see; when unsure, leave it out.
 """ + NAMING + """
 """ + BLOCKED_RULE
 
+QUESTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intent": {"type": "string", "enum": ["where", "is_on", "taken", "brought", "what_on", "other"]},
+        "items": _item_list,
+        "camera": {"type": "string"},
+    },
+    "required": ["intent", "items", "camera"],
+    "additionalProperties": False,
+}
+
+QUESTION_PROMPT = """You route questions sent to a home item-tracking app. Turn the question into JSON; do not answer it.
+Cameras (each watches one surface): {cams}.
+Items the cameras have seen so far: {known}.
+
+intent:
+- "where": where an item is / where it was left ("where are my keys?", "where did I last leave my keys?")
+- "is_on": whether an item is on a surface or still at home ("is my calculator on the desk?", "did I leave my wallet at home?")
+- "taken": whether / when an item was taken ("did I take my wallet?", "when did I take my meds?")
+- "brought": when an item was put down or brought back ("when did I put my keys down?")
+- "what_on": what is on a surface or at home ("what's on my desk?", "what did I leave behind?")
+- "other": anything else
+items: the item(s) asked about as short lowercase generic names (1-2 words). When the user means an item from the
+list above, use exactly that name ("my meds" -> "medication", "ID" -> "id card", "AirPods" -> "airpods case");
+otherwise prefer these standard names when they fit: {vocab}. Empty for "what_on" and "other".
+camera: the camera name from the list when the question names one of those surfaces or cameras, else "".
+
+Question: {question}"""
+
+LOOK_SCHEMA = {
+    "type": "object",
+    "properties": {"present": {"type": "boolean"}, "where": {"type": "string"}},
+    "required": ["present", "where"],
+    "additionalProperties": False,
+}
+
+LOOK_PROMPT = """This is a picture of the "{zone}" area in a home, from a fixed low-resolution camera.
+Is there a {item} in it? Look carefully, including small, partly hidden or oddly lit objects, but answer only
+from what you can actually see; if you are not reasonably sure, say it is not there.
+"where": if present, where it is in the picture in a few words (e.g. "bottom left, next to the mug"), else ""."""
+
 _client = None
 
 
@@ -128,16 +174,35 @@ def new_objects(background, now, known_items=(), zone_name="zone", hints=()):
     Returns {"blocked": bool, "present": [objects in NOW not in BACKGROUND]} or None."""
     prompt = _with_hints(NEW_OBJECTS_PROMPT.format(zone=zone_name, known=", ".join(known_items) or "none",
                                                    vocab=", ".join(ITEM_VOCABULARY)), hints)
-    return _call(prompt, [_jpeg_bytes(background), _jpeg_bytes(now)], LIST_SCHEMA, "new_objects")
+    return _call(prompt, [_jpeg_bytes(background), _jpeg_bytes(now)], LIST_SCHEMA, "new_objects", _clean)
 
 
 def list_zone_items(crop, zone_name="zone", hints=()):
     """First inventory of a zone (no baseline yet). Returns {"blocked", "present": [...]} or None."""
     return _call(_with_hints(LIST_PROMPT.format(zone=zone_name, vocab=", ".join(ITEM_VOCABULARY)), hints),
-                 [_jpeg_bytes(crop)], LIST_SCHEMA, "list")
+                 [_jpeg_bytes(crop)], LIST_SCHEMA, "list", _clean)
 
 
-def _call(prompt, images, schema, kind):
+def parse_question(question, cams, known_items):
+    """Free-text Telegram question → {"intent", "items": [...], "camera": name or ""} or None.
+    cams: e.g. ['desk (camera 3)', 'cam2 (camera 2)']. Text only, no photos."""
+    prompt = QUESTION_PROMPT.format(cams=", ".join(cams) or "none", known=", ".join(known_items) or "none yet",
+                                    vocab=", ".join(ITEM_VOCABULARY), question=question.strip()[:500])
+    def post(d):
+        return {"intent": d.get("intent", "other"), "items": [normalize_item(i) for i in d.get("items", []) if str(i).strip()],
+                "camera": str(d.get("camera", "")).strip()}
+    return _call(prompt, [], QUESTION_SCHEMA, "question", post, metric="query")
+
+
+def look_for(photo, item, zone_name="zone"):
+    """Fresh photo + one item → {"present": bool, "where": str} or None."""
+    return _call(LOOK_PROMPT.format(zone=zone_name, item=item), [_jpeg_bytes(photo)], LOOK_SCHEMA, "look_for",
+                 lambda d: {"present": bool(d.get("present")), "where": str(d.get("where", ""))}, metric="query")
+
+
+def _call(prompt, images, schema, kind, post, metric="llm"):
+    """post: turns the provider's parsed JSON into the result. metric: prefix for the metrics rows
+    ("llm" = detection pipeline, shown on Stats; "query" = Telegram questions)."""
     t0 = time.time()
     try:
         if PROVIDER == 'anthropic':
@@ -147,6 +212,7 @@ def _call(prompt, images, schema, kind):
         else:
             log.error(f"[llm] Unknown LLM_PROVIDER: {PROVIDER}")
             return None
+        result = post(result) if result is not None else None
     except Exception as e:
         log.error(f"[llm] {kind} call failed: {type(e).__name__}: {e}")
         result, usage = None, {}
@@ -154,12 +220,12 @@ def _call(prompt, images, schema, kind):
     ms = (time.time() - t0) * 1000
     from server.db import get_db, record_metric
     db = get_db()
-    record_metric("llm_calls", 1, db=db)
-    record_metric("llm_ms", ms, db=db)
+    record_metric(f"{metric}_calls", 1, db=db)
+    record_metric(f"{metric}_ms", ms, db=db)
     for k, v in usage.items():
-        record_metric(f"llm_{k}", v, db=db)
+        record_metric(f"{metric}_{k}", v, db=db)
     if result is None:
-        record_metric("llm_failures", 1, db=db)
+        record_metric(f"{metric}_failures", 1, db=db)
     db.commit()
     db.close()
     log.info(f"[llm] {kind} → {result} in {ms:.0f}ms {usage}")
@@ -192,7 +258,7 @@ def _call_anthropic(prompt, images, schema):
         log.warning(f"[llm] stop_reason={response.stop_reason} (request {response._request_id})")
         return None, usage
     text = next(b.text for b in response.content if b.type == "text")
-    return _clean(json.loads(text)), usage
+    return json.loads(text), usage
 
 
 def _call_openai(prompt, images, schema):
@@ -208,7 +274,7 @@ def _call_openai(prompt, images, schema):
         messages=[{"role": "user", "content": content}],
     )
     usage = {"input_tokens": response.usage.prompt_tokens, "output_tokens": response.usage.completion_tokens}
-    return _clean(json.loads(response.choices[0].message.content)), usage
+    return json.loads(response.choices[0].message.content), usage
 
 
 def normalize_item(name):

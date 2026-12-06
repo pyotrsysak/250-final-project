@@ -17,14 +17,20 @@ A Flask dashboard shows live views, setup, an event timeline and metrics.
 - **"Anything new" detection:** each camera is calibrated on its empty surface; any object that wasn't in
   the calibration is reported, named or not (open vocabulary, ~53 standard names such as keys, wallet, pen,
   lighter, notebook).
-- **Forgotten-item alert on departure** with the camera's photo; **removal alert** for watched items while
-  away; **intrusion alert** for motion while away; 5-minute cooldowns.
+- **Core items** (default: wallet, keys, ID card) are watched on every camera; each camera can add extras
+  or watch "anything left here".
+- **Forgotten-item alert on departure** with the camera's photo, once per item on every departure;
+  **removal alert** for watched items while away; **intrusion alert** for motion while away (5-minute
+  cooldowns for these).
 - **Departure from the phone's location** (Telegram live location, 150 m geofence), with `/away` / `/home`
   and a dashboard button as manual overrides.
-- **Telegram bot** (works from anywhere, long polling): `/snap`, `/where`, `/history`, `/status`, …
+- **Telegram bot** (works from anywhere, long polling): ask in plain English ("where are my keys?", "is my
+  calculator on the desk?", "did I take my wallet?"); if the log says no, it takes a fresh photo and looks
+  before answering. Plus `/snap`, `/where`, `/history`, `/status`, …
 - **Web dashboard:** Home (every camera: photo, what's on it now, what it reminds you about, edit /
-  calibrate; live activity feed), History (day-by-day timeline with photos and filters), Stats (measured
-  numbers for the write-up).
+  calibrate; core items; live activity feed), Items (every item ever seen: where it is now or when it was
+  taken, with its full brought/taken timeline), History (day-by-day timeline with photos and filters),
+  Stats (measured numbers for the write-up).
 - Virtual sensor: laptop battery / charging (psutil) → alerts while away.
 
 ## Hardware
@@ -58,9 +64,10 @@ thread processes every frame (person boxes for occlusion and alert wording; othe
 to Claude only as unreliable hints). A second worker runs the per-camera logic: a cheap 96×72 pixel diff
 decides whether anything changed; only then is Claude asked "which objects are in NOW that are not in the
 calibrated BACKGROUND?". The answer becomes the camera's current state; added/removed events are computed
-in code. A rules engine (1 s tick) handles away mode, the forgotten-item check, intrusion, battery and
-cooldowns. Alerts go out through Telegram's HTTPS Bot API; the bot itself uses long polling, so nothing
-needs port forwarding.
+in code. A rules engine (1 s tick) handles away mode, the forgotten-item check (once per item per
+departure), intrusion, battery and cooldowns. Alerts go out through Telegram's HTTPS Bot API; the bot itself
+uses long polling, so nothing needs port forwarding. Free-text questions: Claude only turns the question into
+{intent, items, camera}; the answer comes from SQLite, and a "no" is double-checked with a fresh snap.
 
 ### HTTP: camera → server
 `POST /api/frame`, body = raw JPEG (must start with `FF D8`, else 400). Reply `200 {"ok":true,"frame_id":N}`
@@ -130,9 +137,10 @@ records what the system detected; `python tools/metrics_report.py` prints the nu
 ## How to use
 1. **Network:** phone hotspot on (2.4 GHz), Mac joined to it, cameras powered → their cards show "Live" on Home.
 2. **Home page, per camera (Edit):** clear the surface → **Calibrate** → wait for "✓ Calibrated" → put things back.
-   Name the camera ("desk"; used in alerts) and pick what to watch: **Anything left on this surface** (default:
-   every object that wasn't in the calibration) or specific items. If a camera is moved, its card warns that
-   the picture no longer matches the calibration: recalibrate.
+   Name the camera ("desk"; used in alerts). Every camera always reminds you about the **core items**
+   (🔔 bar at the top of Home → Edit); per camera, add extras or switch on **Anything left on this surface**
+   (every object that wasn't in the calibration). If a camera is moved, its card warns that the picture no
+   longer matches the calibration: recalibrate.
 3. **Telegram:** `/sethome` and send your current location from home, then **Share My Live Location → until
    I turn it off**. Going > 150 m from home = departure; coming back within 100 m turns away mode off.
 4. **Manual away (demo):** the **I'm leaving / I'm back** button at the top of every dashboard page, or `/away` and `/home`.
@@ -141,11 +149,13 @@ records what the system detected; `python tools/metrics_report.py` prints the nu
 Telegram commands: `/status` (cameras, away mode, who's home, battery) · `/snap [camera]` (fresh photo, e.g.
 `/snap 2`, `/snap desk`, or all) · `/where <item>` · `/history <item>` · `/sethome` · `/away` · `/home` ·
 `/battery` · `/recalibrate` (clear the surfaces first) · `/testalert` · `/help`. Only allowlisted users get
-answers.
+answers. Or just type a question: "where are my keys?", "is my calculator on cam3?", "did I take my wallet?",
+"what's on the desk?", "what did I leave behind?".
 
-Dashboard pages: **Home** (a card per camera: latest photo, items on it now, which ones it reminds you about,
-offline / not-calibrated / camera-moved warnings, Edit panel to rename / pick items / calibrate, "Refresh photo";
-plus a live feed of what happened) · **History** (grouped by day, filters: items / alerts / home & away / people,
+Dashboard pages: **Home** (core items bar; a card per camera: latest photo, items on it now, which ones it
+reminds you about, offline / not-calibrated / camera-moved warnings, Edit panel to rename / pick items /
+calibrate, "Refresh photo"; plus a live feed of what happened) · **Items** (one row per item: on which camera
+now, or when it was taken; click for every time it was brought in, taken, or left behind) · **History** (grouped by day, filters: items / alerts / home & away / people,
 camera, item search; photos open full size; 📲 marks what was pushed to the phone) · **Stats** (on-camera
 filtering, frame funnel, Claude and alert latency, Claude calls per hour, trial accuracy, per-camera counters).
 

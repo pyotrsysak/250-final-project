@@ -28,7 +28,7 @@ function describe(e) {
     const d = e.details || {}, where = e.where ? esc(cap(e.where)) : 'a camera', item = esc(e.item || '');
     switch (e.type) {
         case 'item_added':     return {ico: '＋', tone: 'info', text: `<b>${cap(item)}</b> appeared on ${where}`};
-        case 'item_removed':   return {ico: '－', tone: '', text: `<b>${cap(item)}</b> was taken from ${where}`};
+        case 'item_removed':   return {ico: '－', tone: '', text: `<b>${cap(item)}</b> ${/[^s]s$/.test(e.item || '') ? 'were' : 'was'} taken from ${where}`};
         case 'forgotten_item': return {ico: '⚠️', tone: 'warn', text: `You left your <b>${item}</b> on ${where}`};
         case 'departure':      return {ico: '🚪', tone: 'bad', text: '<b>You left home</b>',
                                        sub: d.reason === 'location' ? `${esc(d.who || 'Phone')} was ${fmtDist(d.distance_m)} from home`

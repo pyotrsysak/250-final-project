@@ -7,6 +7,12 @@
         <p id="summary">Loading…</p>
     </div>
 </div>
+<div class="core-bar">
+    <span class="lbl">🔔 Core items</span>
+    <span class="items" id="coreChips"></span>
+    <span class="muted">Every camera reminds you about these when you leave.</span>
+    <button class="btn" onclick="openCore()">Edit</button>
+</div>
 <div class="home-grid">
     <section class="cams" id="cams"></section>
     <aside class="feed">
@@ -16,7 +22,7 @@
 </div>
 
 <!-- Camera editor: name, what to alert on, calibration -->
-<div class="scrim" id="scrim" onclick="closeEditor()"></div>
+<div class="scrim" id="scrim" onclick="closeEditor(); closeCore()"></div>
 <aside class="drawer" id="drawer" aria-label="Edit camera">
     <header><h2 id="edTitle">Edit camera</h2><button class="btn ghost" onclick="closeEditor()" aria-label="Close">✕</button></header>
     <div class="content">
@@ -27,11 +33,12 @@
         </div>
         <div>
             <div class="label">When I leave, remind me about…</div>
-            <div class="switch-row" id="edAny" onclick="toggleAny()">
+            <div class="core-note" id="edCore"></div>
+            <div class="switch-row" id="edAny" onclick="toggleAny()" style="margin-top:10px">
                 <div class="switch"></div>
                 <div><b>Anything left on this surface</b><span>Every object that wasn't there when you calibrated counts: pens, keys, whatever.</span></div>
             </div>
-            <div class="label" style="margin-top:16px">…or only these items</div>
+            <div class="label" style="margin-top:16px">…or, on this camera only, also these</div>
             <div class="pick" id="edPick"></div>
             <div class="field" style="margin-top:10px">
                 <input id="edAdd" type="search" placeholder="Add another item and press Enter">
@@ -54,11 +61,27 @@
         <button class="btn primary" onclick="saveEditor()">Save</button>
     </footer>
 </aside>
+
+<!-- Core items: reminded about on every camera (server/items.py) -->
+<aside class="drawer" id="coreDrawer" aria-label="Core items">
+    <header><h2>Core items</h2><button class="btn ghost" onclick="closeCore()" aria-label="Close">✕</button></header>
+    <div class="content">
+        <p class="muted">Whenever you leave, every camera checks for these. If one is still on a surface, you get a
+            Telegram reminder with the photo. Each camera can add its own extras in its Edit panel.</p>
+        <div class="pick" id="corePick"></div>
+        <div class="field"><input id="coreAdd" type="search" placeholder="Add another item and press Enter"></div>
+    </div>
+    <footer>
+        <span class="msg" id="coreMsg"></span>
+        <button class="btn ghost" onclick="closeCore()">Cancel</button>
+        <button class="btn primary" onclick="saveCore()">Save</button>
+    </footer>
+</aside>
 {% endblock %}
 
 {% block scripts %}
 <script>
-let LIVE = null, VOCAB = [];
+let LIVE = null, VOCAB = [], CORE = [];
 const signal = r => r == null ? '' : r > -60 ? 'strong signal' : r > -70 ? 'ok signal' : 'weak signal';
 
 function zoneOf(cam) {
@@ -75,12 +98,14 @@ function cardBody(cam) {
     const z = zoneOf(cam);
     if (!z) return `<div class="cam-title"><h2>Camera ${cam.id}</h2></div><p class="muted">Waiting for its first picture…</p>`;
     const w = watchOf(z), items = z.items || [];
-    const isWatched = i => w.any || w.items.includes(i);
+    const extra = w.items.filter(i => !CORE.includes(i));
+    const isWatched = i => w.any || CORE.includes(i) || w.items.includes(i);
     const chips = items.length
         ? `<div class="items">${items.map(i => `<span class="item ${isWatched(i) ? 'watched' : ''}">${isWatched(i) ? '🔔 ' : ''}${esc(i)}</span>`).join('')}</div>`
         : `<div class="clear-note">${z.calibrated ? 'Nothing here: the surface looks just like its calibration.' : '–'}</div>`;
     const alertsOn = w.any ? '<b>anything</b> left here'
-        : w.items.length ? `<b>${w.items.map(esc).join(', ')}</b>` : '<b>nothing</b> (reminders off)';
+        : (CORE.length ? `core items` : '') + (extra.length ? `${CORE.length ? ' + ' : ''}<b>${extra.map(esc).join(', ')}</b>` : '')
+          || '<b>nothing</b> (reminders off)';
     let notice = '';
     if (!cam.online) {
         notice = `<div class="notice bad"><span>⚪</span><div class="grow">Offline since <span data-ago="${cam.last_seen || 0}"></span>. Showing the last thing it saw; it won't send reminders until it's back.</div></div>`;
@@ -130,6 +155,10 @@ async function refresh() {
     try {
         LIVE = await api('/api/live');
         renderStatus(LIVE.away, LIVE.presence);
+        CORE = LIVE.core_items || [];
+        const cc = CORE.map(i => `<span class="item watched">${esc(i)}</span>`).join('') || '<span class="muted">none</span>';
+        const chipsEl = document.getElementById('coreChips');
+        if (chipsEl.dataset.sig !== cc) { chipsEl.innerHTML = cc; chipsEl.dataset.sig = cc; }
         if (!LIVE.cameras.length) {
             document.getElementById('cams').innerHTML = '<p class="empty">No cameras yet. Power one on and it shows up here.</p>';
         } else {
@@ -162,7 +191,7 @@ async function refreshFeed() {
 const ed = {camId: null, zoneId: null, any: false, items: new Set(), extra: []};
 function openEditor(camId) {
     const cam = LIVE.cameras.find(c => c.id === camId), z = zoneOf(cam), w = watchOf(z);
-    Object.assign(ed, {camId, zoneId: z.id, any: w.any, items: new Set(w.items), extra: []});
+    Object.assign(ed, {camId, zoneId: z.id, any: w.any, items: new Set(w.items.filter(i => !CORE.includes(i))), extra: []});
     document.getElementById('edTitle').textContent = `${cap(z.name)} · camera ${camId}`;
     document.getElementById('edName').value = z.name;
     document.getElementById('edMsg').textContent = '';
@@ -178,8 +207,12 @@ function closeEditor() {
 function renderEditor() {
     const cam = LIVE.cameras.find(c => c.id === ed.camId), z = zoneOf(cam);
     document.getElementById('edAny').classList.toggle('on', ed.any);
-    // Things seen here first, then what's selected, then the standard names
-    const names = [...new Set([...(z.items || []), ...(z.seen_items || []), ...ed.items, ...ed.extra, ...VOCAB])];
+    document.getElementById('edCore').innerHTML = CORE.length
+        ? `Always: your core items (<b>${CORE.map(esc).join(', ')}</b>), on every camera. <a href="#" onclick="closeEditor(); openCore(); return false">Change core items</a>`
+        : `No core items set. <a href="#" onclick="closeEditor(); openCore(); return false">Add some</a>`;
+    // Things seen here first, then what's selected, then the standard names (core items are already covered)
+    const names = [...new Set([...(z.items || []), ...(z.seen_items || []), ...ed.items, ...ed.extra, ...VOCAB])]
+        .filter(n => !CORE.includes(n));
     const pick = document.getElementById('edPick');
     pick.classList.toggle('disabled', ed.any);
     pick.innerHTML = names.map(n => `<button class="${ed.items.has(n) ? 'on' : ''}" data-n="${esc(n)}">${esc(n)}</button>`).join('');
@@ -222,7 +255,46 @@ async function snap(camId) {
     try { await api(`/api/snap/${camId}`, {method: 'POST'}); toast('Asked the camera for a fresh photo'); }
     catch (e) { toast('Could not reach the camera: ' + e.message); }
 }
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeEditor(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeEditor(); closeCore(); } });
+
+// ---------- core items editor ----------
+const core = {items: new Set(), extra: []};
+function openCore() {
+    core.items = new Set(CORE); core.extra = [];
+    document.getElementById('coreMsg').textContent = '';
+    renderCore();
+    document.getElementById('scrim').classList.add('open');
+    document.getElementById('coreDrawer').classList.add('open');
+}
+function closeCore() {
+    document.getElementById('coreDrawer').classList.remove('open');
+    if (!document.getElementById('drawer').classList.contains('open')) document.getElementById('scrim').classList.remove('open');
+}
+function renderCore() {
+    const seen = LIVE ? LIVE.cameras.flatMap(c => c.zones.flatMap(z => [...(z.items || []), ...(z.seen_items || [])])) : [];
+    const names = [...new Set([...core.extra, ...core.items, ...VOCAB, ...seen])];
+    document.getElementById('corePick').innerHTML =
+        names.map(n => `<button class="${core.items.has(n) ? 'on' : ''}" data-n="${esc(n)}">${esc(n)}</button>`).join('');
+}
+document.getElementById('corePick').addEventListener('click', e => {
+    const n = e.target.dataset && e.target.dataset.n;
+    if (!n) return;
+    core.items.has(n) ? core.items.delete(n) : core.items.add(n);
+    e.target.classList.toggle('on');
+});
+document.getElementById('coreAdd').addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    const n = e.target.value.trim().toLowerCase();
+    if (!n) return;
+    core.extra.unshift(n); core.items.add(n); e.target.value = '';
+    renderCore();
+});
+async function saveCore() {
+    try {
+        const r = await api('/api/core_items', {method: 'PUT', body: JSON.stringify({items: [...core.items]})});
+        CORE = r.core; closeCore(); toast('Core items saved'); refresh();
+    } catch (e) { document.getElementById('coreMsg').textContent = e.message; }
+}
 
 (async () => {
     try { VOCAB = await api('/api/vocab'); } catch (e) {}
