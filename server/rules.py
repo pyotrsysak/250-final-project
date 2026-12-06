@@ -36,6 +36,10 @@ ANY_ITEM = "anything"   # take-with wildcard (same value as zones.ANY_ITEM)
 log = logging.getLogger(__name__)
 
 # --- Configuration (.env) ---
+# Departure normally comes from phone location (location.py). Camera-based departure ("no person on
+# any camera for DEPARTURE_SECONDS") is OFF by default: our cameras sit right on the surfaces they
+# watch and never see anyone walk out, so "no person" only meant "nobody's hand on the desk".
+AUTO_DEPARTURE_CAMERAS = os.getenv('AUTO_DEPARTURE_CAMERAS', '0') == '1'
 DEPARTURE_TIMEOUT_S = float(os.getenv('DEPARTURE_SECONDS', 20))   # all views clear this long → departure
 COOLDOWN_S = float(os.getenv('ALERT_COOLDOWN_SECONDS', 300))      # same alert at most once per 5 min
 INTRUSION_MIN_CONF = float(os.getenv('INTRUSION_MIN_CONF', 0.5))  # YOLO person conf to say "person" (vs "motion")
@@ -43,8 +47,8 @@ MOTION_KINDS = ("start", "during")   # frames the camera only sends when its cha
 SETTLE_WAIT_MAX_S = float(os.getenv('SETTLE_WAIT_MAX_S', 30))     # after departure, wait this long at most for zones
 BATTERY_LOW_PCT = float(os.getenv('BATTERY_LOW_PCT', 20))
 # After a *manual* /away the user is usually still walking out the door: don't flag them as an
-# intruder (or their grabbing keys as "item removed") for this long. Auto-departure needs no grace:
-# it only fires after every camera has already been empty for DEPARTURE_SECONDS.
+# intruder (or their grabbing keys as "item removed") for this long. Location/camera departure needs
+# no grace: you're already 150 m away, or every camera has been empty for DEPARTURE_SECONDS.
 MANUAL_AWAY_GRACE_S = float(os.getenv('MANUAL_AWAY_GRACE_S', 30))
 ONLINE_WINDOW_S = 30          # camera counts as online if heard from (HTTP or MQTT) within this
 TICK_S = 1.0
@@ -70,6 +74,7 @@ def is_away():
 
 def status():
     """Snapshot for the dashboard / Telegram /status."""
+    loc = _location_status()           # outside _lock: it reads the DB
     with _lock:
         now = time.time()
         clear_for = now - _all_clear_since if _all_clear_since else None
@@ -78,11 +83,22 @@ def status():
             "last_person_ts": _last_person_seen or None,
             "all_clear_for_s": round(clear_for, 1) if clear_for is not None else None,
             "departure_in_s": (round(max(0.0, DEPARTURE_TIMEOUT_S - clear_for), 1)
-                               if clear_for is not None and _present and not _away_mode else None),
+                               if AUTO_DEPARTURE_CAMERAS and clear_for is not None and _present
+                               and not _away_mode else None),
             "departure_timeout_s": DEPARTURE_TIMEOUT_S,
             "alerts_armed_in_s": (round(_armed_at - now, 1) if _away_mode and _armed_at and _armed_at > now
                                   else None),
+            "location": loc,
         }
+
+
+def _location_status():
+    try:
+        from server import location
+        return location.status()
+    except Exception as e:                      # never let the dashboard break over this
+        log.warning(f"[rules] location status failed: {e}")
+        return None
 
 
 def set_away(away, manual=True):
@@ -93,18 +109,18 @@ def set_away(away, manual=True):
         go_home()
 
 
-def go_home():
+def go_home(reason="manual"):
     global _away_mode, _away_since, _armed_at, _present, _all_clear_since
     with _lock:
         was_away = _away_mode
         _away_mode, _away_since, _armed_at = False, None, None
         _present, _all_clear_since = False, None   # re-arms departure for the next time someone is seen
     if was_away:
-        log_event('home', details={"manual": True})
-    log.info("[rules] Away mode OFF")
+        log_event('home', details={"reason": reason})
+    log.info(f"[rules] Away mode OFF ({reason})")
 
 
-def go_away(reason="departure", t0=None, clear_for=None):
+def go_away(reason="departure", t0=None, clear_for=None, extra=None):
     """Enter away mode, then (in the background) check zones for forgotten take-with items."""
     global _away_mode, _away_since, _armed_at, _present, _all_clear_since
     t0 = t0 or time.time()
@@ -114,7 +130,7 @@ def go_away(reason="departure", t0=None, clear_for=None):
         _away_mode, _away_since = True, t0
         _armed_at = t0 + (MANUAL_AWAY_GRACE_S if reason == "manual" else 0)
         _present, _all_clear_since = False, None
-    details = {"reason": reason}
+    details = {"reason": reason, **(extra or {})}
     if clear_for is not None:
         details["nobody_seen_for_s"] = round(clear_for, 1)
     log_event('departure', details=details)
@@ -170,7 +186,9 @@ def start():
     if _worker is None:
         _worker = threading.Thread(target=_tick_loop, name="rules", daemon=True)
         _worker.start()
-        log.info(f"[rules] Started (departure after {DEPARTURE_TIMEOUT_S:.0f}s clear, cooldown {COOLDOWN_S:.0f}s)")
+        how = (f"phone location + cameras ({DEPARTURE_TIMEOUT_S:.0f}s clear)" if AUTO_DEPARTURE_CAMERAS
+               else "phone location (camera departure off)")
+        log.info(f"[rules] Started (departure: {how}, cooldown {COOLDOWN_S:.0f}s)")
 
 
 # ------------------------------------------------------------------ departure detection
@@ -184,6 +202,8 @@ def _online_cams():
 def check_departure():
     """One tick of the presence state machine. Returns True if a departure just fired."""
     global _all_clear_since
+    if not AUTO_DEPARTURE_CAMERAS:
+        return False
     online = _online_cams()
     now = time.time()
     with _lock:

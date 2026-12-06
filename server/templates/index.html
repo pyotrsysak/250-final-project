@@ -91,18 +91,24 @@
     const lastFrameId = {};
     // Presence / departure state from the rules engine (server/rules.py)
     let awayNow = false;
+    const fmtDist = m => m < 1000 ? `${m} m` : `${(m / 1000).toFixed(1)} km`;
     function renderPresence(away, p) {
         awayNow = away;
         const el = document.getElementById('presence');
+        // Who's home, from Telegram live location (server/location.py)
+        const loc = p.location || {};
+        const who = (loc.people || []).map(x => `${x.name} ${x.inside ? 'home' : 'out'} (${fmtDist(x.dist_m)})`).join(' · ');
+        const locText = !loc.home_set ? '📍 home not set (/sethome in Telegram)'
+                      : who ? `📍 ${who}` : '📍 nobody sharing location';
         if (away) {
-            el.textContent = p.alerts_armed_in_s != null ? `alerts arm in ${Math.ceil(p.alerts_armed_in_s)}s`
-                                                         : 'watching for intruders';
+            el.textContent = (p.alerts_armed_in_s != null ? `alerts arm in ${Math.ceil(p.alerts_armed_in_s)}s`
+                                                          : 'watching for intruders') + (who ? ` · 📍 ${who}` : '');
             el.className = 'pill away';
         } else if (p.departure_in_s != null) {
             el.textContent = `nobody on camera · departure in ${Math.ceil(p.departure_in_s)}s`;
             el.className = 'pill warn';
         } else {
-            el.textContent = p.present ? 'someone home' : 'nobody seen yet';
+            el.textContent = locText;
             el.className = 'pill';
         }
         document.getElementById('awayBtn').textContent = away ? "I'm home" : 'Set away';

@@ -28,10 +28,15 @@ HELP = """Did I Forget It? 🏠
 /snap [cam|zone] — fresh photo (e.g. /snap 2, /snap desk, or /snap for all)
 /where <item> — where did I last see it?
 /history <item> — recent events for an item
-/away, /home — toggle away mode
+/sethome — set home (then send your location)
+/away, /home — toggle away mode by hand
 /battery — laptop battery
 /recalibrate — reset zone baselines
-/testalert — send a test push alert"""
+/testalert — send a test push alert
+
+📍 Automatic departure: share your Live Location with me once
+(📎 → Location → Share My Live Location → until I turn it off).
+When you go 150 m from home I check what you left behind; when you're back, away mode turns off."""
 
 
 # ------------------------------------------------------------------ helpers
@@ -54,7 +59,7 @@ def guarded(fn):
             await fn(update, context)
         except Exception as e:
             log.exception(f"[bot] /{fn.__name__} failed: {e}")
-            await update.message.reply_text(f"⚠️ Something broke: {e}")
+            await update.effective_message.reply_text(f"⚠️ Something broke: {e}")
     wrapper.__name__ = fn.__name__
     return wrapper
 
@@ -124,13 +129,16 @@ async def cmd_status(update, context):
     db.close()
     st = rules.status()
     lines = [f"Away mode: {'ON 🔒' if st['away'] else 'OFF 🏠'}"]
-    if not st["away"]:
-        if st["departure_in_s"] is not None:
-            lines.append(f"👀 Nobody on camera — departure in {st['departure_in_s']:.0f}s")
-        elif st["present"]:
-            lines.append(f"🙋 Someone's home (last seen {_ago(st['last_person_ts'])})")
-        else:
-            lines.append("Nobody seen yet")
+    if not st["away"] and st["departure_in_s"] is not None:
+        lines.append(f"👀 Nobody on camera — departure in {st['departure_in_s']:.0f}s")
+    loc = st.get("location") or {}
+    if not loc.get("home_set"):
+        lines.append("📍 Home not set: /sethome")
+    elif not loc.get("people"):
+        lines.append("📍 Nobody is sharing their live location with me yet")
+    for p in loc.get("people", []):
+        lines.append(f"📍 {p['name']}: {'home' if p['inside'] else 'away'}, {_dist(p['dist_m'])} from home "
+                     f"({'live' if p['live'] else 'last'} fix {_ago(time.time() - p['age_s'])})")
     for c in cams:
         online = c["last_seen"] and time.time() - c["last_seen"] < 30
         saved = f", {100 - 100 * c['sent'] // c['captured']}% frames filtered" if c["captured"] else ""
@@ -261,6 +269,53 @@ async def cmd_home(update, context):
     await update.message.reply_text("Welcome home! Away mode OFF 🏠")
 
 
+def _dist(m):
+    return f"{m:.0f} m" if m < 1000 else f"{m / 1000:.1f} km"
+
+
+@guarded
+async def cmd_sethome(update, context):
+    context.user_data["await_home"] = True
+    await update.message.reply_text(
+        "Send me your current location while you're at home:\n📎 → Location → Send My Current Location")
+
+
+@guarded
+async def on_location(update, context):
+    """Location messages AND live-location updates (Telegram sends those as edits of the message)."""
+    from server import location
+    msg = update.effective_message
+    loc = msg.location
+    user = update.effective_user
+    name = user.first_name or str(user.id)
+    say = lambda text: context.bot.send_message(chat_id=msg.chat_id, text=text)
+
+    if context.user_data.pop("await_home", False):
+        location.set_home(loc.latitude, loc.longitude)
+        acc = f" (±{loc.horizontal_accuracy:.0f} m)" if loc.horizontal_accuracy else ""
+        await say(f"🏠 Home set{acc}. Now share your Live Location with me "
+                  f"(📎 → Location → Share My Live Location → until I turn it off) "
+                  f"and I'll notice when you leave.")
+        return
+
+    # Live location: still live until the original message date + live_period
+    live_until = msg.date.timestamp() + loc.live_period if loc.live_period else None
+    event, dist = location.on_location(user.id, name, loc.latitude, loc.longitude,
+                                       accuracy=loc.horizontal_accuracy, live_until=live_until)
+    if event == "no_home":
+        await say("I don't know where home is yet: send /sethome first.")
+    elif event == "left":
+        await say(f"👋 You left home ({_dist(dist)} away). Away mode ON: checking what you left behind…")
+    elif event == "arrived":
+        await say("🏠 Welcome home! Away mode OFF.")
+    elif event == "first":
+        where = "at home" if dist <= location.HOME_RADIUS_M else f"{_dist(dist)} from home"
+        await say(f"📍 Got your {'live ' if live_until else ''}location: you're {where}. "
+                  + ("I'll notice when you leave." if live_until else
+                     "Share your Live Location so I can tell when you leave."))
+    # every other live update: silent
+
+
 @guarded
 async def cmd_battery(update, context):
     import psutil
@@ -318,10 +373,11 @@ def start_bot():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     for name, fn in [("start", cmd_help), ("help", cmd_help), ("status", cmd_status),
                      ("snap", cmd_snap), ("where", cmd_where), ("history", cmd_history),
-                     ("away", cmd_away), ("home", cmd_home), ("battery", cmd_battery),
+                     ("away", cmd_away), ("home", cmd_home), ("sethome", cmd_sethome), ("battery", cmd_battery),
                      ("recalibrate", cmd_recalibrate), ("testalert", cmd_testalert)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.LOCATION, on_location))   # also matches live-location edits
 
     def _run():
         # Non-main thread: needs its own event loop, and can't install signal handlers.

@@ -85,3 +85,9 @@ CREATE INDEX IF NOT EXISTS idx_metrics_name_ts ON metrics(name, ts);
 INSERT OR IGNORE INTO cameras (id, name) VALUES (1, 'cam1');
 INSERT OR IGNORE INTO cameras (id, name) VALUES (2, 'cam2');
 INSERT OR IGNORE INTO cameras (id, name) VALUES (3, 'cam3');
+
+-- Small key/value settings (e.g. 'home' = {"lat","lon"} for the location geofence)
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);

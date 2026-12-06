@@ -211,3 +211,21 @@ in < 2 s, both via `mosquitto_pub` and the dashboard button.
 - Real Claude, cam 2 frames: background = empty, now = lighter → `['lighter']`; empty vs empty → `[]`; background with lighter vs now empty → `[]` (things in the background are never "new").
 - **Live bug, fixed:** first calibration attempt on all 3 cams came back `blocked`. cam 2 sits a few cm above the desk with a paper towel filling a corner; the blocked rule said "hand, arm, body *or other large object*", and this close up every object is large. Now only part of a person counts as blocked; everything else is background or a new object. Same frame then: `blocked: false`.
 - Rules: harness all pass. New check: `anything` zone with [lighter, pen] → one alert naming both; zone with take-with [keys] and only a pen → no alert; cooldown holds.
+
+## [server] Departure from phone location instead of cameras (Dec 5, 2026, ~7:05 PM)
+
+**What happened live:** right after we put a lighter under cam 2, the system decided we'd left the house: departure, a Telegram "you left your lighter" alert, then away mode and intrusion alerts while we were still sitting there handling the cameras. Cause: camera-based departure = "a person was seen, then no person on any camera for 20 s". Our cameras sit a few cm from the surfaces they watch, so the only "person" they ever see is a hand reaching in, and "no person for 20 s" just meant "nobody's touching the desk".
+
+**Decision: departure comes from the phone's location** (`server/location.py`), not the cameras.
+- Each of us shares Telegram **Live Location** with the bot once ("until I turn it off"). Telegram delivers the position updates to the bot over the same long-polling connection, as edits of the location message. No extra app, no port forwarding, works from anywhere.
+- `/sethome` + "send current location" stores the home point (local SQLite `settings` table).
+- Geofence with **hysteresis**: leaving = > 150 m from home, coming back = < 100 m, so GPS jitter at the boundary can't flap away/home. Fixes vaguer than ±100 m are ignored.
+- Only **crossings** act: a fix at home while in manual away mode (demo) doesn't cancel it.
+- Two people: departure when everyone who is live-sharing is outside; anyone coming back = arrival. Someone whose live share expired doesn't block departure.
+- Leaving → `departure` event `{"reason": "location", "who", "distance_m"}` → away mode → forgotten-item check → Telegram alert. Coming back → away mode off automatically.
+- Camera-based departure is still in the code but **off by default** (`AUTO_DEPARTURE_CAMERAS=0`). `/away`, `/home` and the dashboard button stay as manual overrides.
+- Privacy: only the home point is stored; fixes are kept in memory as a distance and never logged as coordinates.
+
+**Limitation (important): the phone is our Wi-Fi.** Everything runs on the iPhone hotspot, so when the phone leaves, the cameras and the laptop lose the network too, and the alert can't be sent. For real use the system needs home Wi-Fi (the cameras just need 2.4 GHz). For the in-class demo, we "leave" by sending the bot a dropped pin somewhere > 150 m away (📎 → Location → move the map → Send Selected Location); a pin back at home = arrival.
+
+**Tests:** geofence harness, all pass: no home → asks for /sethome; 140 m still home; ±500 m fix ignored; 400 m → departure + away; 120 m on the way back still away (hysteresis); 60 m → arrival; manual away not cancelled by a home fix; two people (one home → no departure; both out → departure; expired share doesn't block). Rules harness (with camera departure turned on) and the "anything" check still pass.
