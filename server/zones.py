@@ -2,6 +2,12 @@
 
 """Zones: crops, clean baselines, occlusion handling, and item diffs (CLAUDE.md §6.4).
 
+ONE ZONE PER CAMERA = THE WHOLE FRAME. The OV3660 images are low quality, so each camera sits right
+next to the surface it watches (desk, nightstand, door tray) and the whole frame is the area of
+interest. Each camera (and each patrol preset of cam 1) gets one full-frame zone, created
+automatically; the user only names it ("desk") and ticks its take-with items on the Setup page.
+The zone table/logic stays general, so drawn sub-zones would still work.
+
 For every `settled` (or `patrol`) frame, after YOLO, each zone of that camera/preset goes through:
 
   1. Occluded?  A *confident* YOLO person box (≥ PERSON_SKIP_CONF) overlaps the zone → skip, no LLM
@@ -43,6 +49,7 @@ DIFF_SIZE = (64, 64)                                            # zone crops com
 PIXEL_DELTA = int(os.getenv("ZONE_PIXEL_DELTA", 25))           # per-pixel change (0-255) that counts
 ZONE_CHANGE_FRAC = float(os.getenv("ZONE_CHANGE_FRAC", 0.03))   # fraction of changed pixels → "changed"
 PERSON_SKIP_CONF = float(os.getenv("PERSON_SKIP_CONF", 0.6))    # YOLO person this sure over a zone → skip w/o LLM
+DEFAULT_TAKE_WITH = ["keys", "wallet", "airpods case", "charger"]
 
 _q = queue.Queue()
 _worker = None
@@ -173,11 +180,32 @@ def diff_fraction(a, b):
 
 # ------------------------------------------------------------------ helpers
 def get_zones_for_cam(cam_id, preset=0):
-    """Return all zones for a camera/preset."""
+    """Zones of a camera/preset view; creates the full-frame zone on first use."""
     db = get_db()
-    rows = db.execute("SELECT * FROM zones WHERE cam_id=? AND preset=?", (cam_id, preset)).fetchall()
+    q = "SELECT * FROM zones WHERE cam_id=? AND preset=?"
+    rows = db.execute(q, (cam_id, preset)).fetchall()
+    if not rows:
+        name = f"cam{cam_id}" + (f" view {preset}" if preset else "")
+        db.execute("INSERT INTO zones (cam_id, preset, name, x, y, w, h, take_with_items) "
+                   "VALUES (?, ?, ?, 0, 0, 1, 1, ?)", (cam_id, preset, name, json.dumps(DEFAULT_TAKE_WITH)))
+        db.commit()
+        rows = db.execute(q, (cam_id, preset)).fetchall()
+        log.info(f"[zones] Created full-frame zone '{name}' for cam {cam_id} preset {preset}")
     db.close()
     return [dict(r) for r in rows]
+
+
+def ensure_camera_zones():
+    """At startup: every camera has its full-frame zone (so the Setup page can name them)."""
+    db = get_db()
+    cam_ids = [r["id"] for r in db.execute("SELECT id FROM cameras ORDER BY id").fetchall()]
+    db.close()
+    for cam_id in cam_ids:
+        get_zones_for_cam(cam_id, 0)
+
+
+def is_full_frame(zone):
+    return zone['x'] <= 0.01 and zone['y'] <= 0.01 and zone['w'] >= 0.98 and zone['h'] >= 0.98
 
 
 def crop_zone(image, zone):

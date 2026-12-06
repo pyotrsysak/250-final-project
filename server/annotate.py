@@ -28,6 +28,8 @@ def annotate(image_path, detections=(), zones=(), highlight_zone_id=None, crop_z
     fh = getattr(font, "size", 10)
 
     for z in zones:
+        if z['x'] <= 0.01 and z['y'] <= 0.01 and z['w'] >= 0.98 and z['h'] >= 0.98:
+            continue   # full-frame zone (the default): a box around the whole photo adds nothing
         box = [z['x'] * W, z['y'] * H, (z['x'] + z['w']) * W, (z['y'] + z['h']) * H]
         width = lw * 2 if z.get('id') == highlight_zone_id else lw
         d.rectangle(box, outline=ZONE, width=width)

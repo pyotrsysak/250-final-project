@@ -177,3 +177,14 @@ in < 2 s, both via `mosquitto_pub` and the dashboard button.
 - Dashboard caption: "Zone items" (what Claude found per zone) instead of YOLO's object list.
 
 **Tests (real Claude):** hand pasted over the phone → `blocked: true`; unchanged scene + bogus hints "clock, toilet" → `present: [phone]`, nothing added; empty shelf + misleading hint "cell phone 0.41" → `present: []`. Rules harness updated for motion-based intrusion: all checks pass (incl. motion while YOLO skipped a frame for backlog).
+
+## [both] Whole frame = the zone; slow removals missed by the camera (Dec 5, 2026, ~6 PM)
+
+**Zones dropped from the UI.** The OV3660 image is poor, so each camera has to sit right next to what it watches; the whole frame is the area of interest. Every camera (and each future patrol preset) now gets one full-frame zone, auto-created. The drawing editor became a **Setup** page: per camera, a name ("desk") used in alerts, take-with items, recalibrate. Full-frame zones aren't drawn as boxes on the dashboard/Telegram photos. Zone logic itself is unchanged (still supports sub-zones).
+
+**Bug found live: taking an item out produced no frame.** Lighter placed in view → `start` … hand held still 2 s → `settled` frame *with the hand in it* → hand + lighter removed smoothly → **nothing sent** (cam online, no more frames). Cause: on-device detection compares each frame only with the *previous* frame. At several captures per second a slow, smooth movement changes < 7% of pixels between any two neighbouring frames, so it never counts as motion.
+
+**Fix (firmware):**
+1. Also compare against a **reference** thumbnail (the scene at the last settled frame). In IDLE, "moving" = big change vs the previous frame **or** vs the reference, so a slow change still trips it.
+2. **Periodic frame every 5 s** while idle, even with no change: the server always has a recent picture, and its zone diff (vs the clean baseline) catches anything the camera-side check missed.
+3. `during` frames at up to 2/s while moving (was 1/s).

@@ -46,6 +46,7 @@ def _init():
 
     # Start the YOLO worker (loads + warms up the model in its own thread)
     from server import pipeline, zones
+    zones.ensure_camera_zones()   # one full-frame zone per camera (named on the Setup page)
     pipeline.start()
     zones.start()   # zone diff + LLM worker (fed by the pipeline)
     from server import rules

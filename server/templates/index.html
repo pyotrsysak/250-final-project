@@ -19,7 +19,7 @@
 
     <nav>
         <a href="/" class="{{ 'active' if page == 'live' }}">Live</a>
-        <a href="/zones" class="{{ 'active' if page == 'zones' }}">Zones</a>
+        <a href="/zones" class="{{ 'active' if page == 'zones' }}">Setup</a>
         <a href="/events" class="{{ 'active' if page == 'events' }}">Events</a>
         <a href="/metrics" class="{{ 'active' if page == 'metrics' }}">Metrics</a>
     </nav>
@@ -45,7 +45,8 @@
         const f = cam.frame;
         if (!f || !f.img_w) return '';
         const W = f.img_w, H = f.img_h, parts = [];
-        for (const z of cam.zones.filter(z => z.preset === f.preset)) {
+        const full = z => z.x <= 0.01 && z.y <= 0.01 && z.w >= 0.98 && z.h >= 0.98;
+        for (const z of cam.zones.filter(z => z.preset === f.preset && !full(z))) {
             parts.push(`<rect x="${z.x * W}" y="${z.y * H}" width="${z.w * W}" height="${z.h * H}"
                 fill="none" stroke="#ffd43b" stroke-width="${W / 320}" stroke-dasharray="${W / 80}"/>
                 <text x="${z.x * W + 4}" y="${z.y * H + W / 32}" fill="#ffd43b" font-size="${W / 36}">${esc(z.name)}${z.items.length ? ': ' + esc(z.items.join(', ')) : ''}</text>`);
@@ -61,13 +62,16 @@
     function camCard(cam, now) {
         const f = cam.frame;
         const saved = cam.captured > 0 ? `${Math.round(100 * (1 - cam.sent / cam.captured))}%` : '–';
-        // Small items (keys, wallet…) aren't in YOLO's classes: Claude checks them per zone (zones.py)
-        const zoneItems = cam.zones.length
-            ? cam.zones.map(z => `${esc(z.name)}: ${esc(z.items.join(', ') || 'empty')}`).join(' · ')
-            : '<i>no zones drawn — items are only tracked inside zones</i>';
+        // What Claude sees in this camera's view (its full-frame zone; zones.py)
+        const views = cam.zones.filter(z => !f || z.preset === f.preset);
+        const zoneItems = views.length
+            ? views.map(z => esc(z.items.join(', ') || 'nothing yet')).join(' · ')
+            : '<i>waiting for the first settled frame</i>';
         return `<div class="cam-card">
             <div class="cam-header">
-                <span class="cam-name">${esc(cam.name)}</span>
+                <span class="cam-name">${esc(cam.name)}${(() => {
+                    const z = cam.zones.find(z => z.preset === (f ? f.preset : 0));
+                    return z && z.name !== cam.name ? ' · ' + esc(z.name) : ''; })()}</span>
                 <span class="cam-status ${cam.online ? 'online' : 'offline'}">${cam.online ? 'online' : 'offline'}</span>
             </div>
             <div class="cam-frame">${f
@@ -76,7 +80,7 @@
             <div class="cam-info">
                 ${f ? `<b>${esc(f.kind)}</b> frame #${f.id} · ${fmtAgo(f.ts, now)}${f.preset ? ` · preset ${f.preset}` : ''}
                     · YOLO ${f.inference_ms ?? '–'}ms ${f.person_present ? '· <span class="person-flag">PERSON</span>' : ''}<br>
-                    Zone items: ${zoneItems}<br>` : ''}
+                    Claude sees: ${zoneItems}<br>` : ''}
                 Last seen ${fmtAgo(cam.last_seen, now)} · RSSI ${cam.rssi ?? '?'} dBm · ${cam.frames_last_min} frames/min
                 · sent ${cam.sent}/${cam.captured} (saved ${saved})
             </div>
