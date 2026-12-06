@@ -50,6 +50,11 @@ PIXEL_DELTA = int(os.getenv("ZONE_PIXEL_DELTA", 25))           # per-pixel chang
 ZONE_CHANGE_FRAC = float(os.getenv("ZONE_CHANGE_FRAC", 0.03))   # fraction of changed pixels → "changed"
 PERSON_SKIP_CONF = float(os.getenv("PERSON_SKIP_CONF", 0.6))    # YOLO person this sure over a zone → skip w/o LLM
 DEFAULT_TAKE_WITH = ["keys", "wallet", "airpods case", "charger"]
+LLM_RETRY_S = float(os.getenv("ZONE_LLM_RETRY_S", 60))   # same picture after a blocked/failed LLM call → wait this long
+
+# zone id → (crop, ts) of the last LLM call that came back blocked/failed. With a frame every 5 s, a hand
+# resting on the desk (or a camera that's just covered) would otherwise cost an LLM call per frame.
+_last_unusable = {}
 
 _q = queue.Queue()
 _worker = None
@@ -119,9 +124,9 @@ def process_frame(frame, yolo):
         record_metric("zone_diff_frac", frac)
 
         if frac < ZONE_CHANGE_FRAC:
-            if any(h.startswith("person") for h in hints):
-                continue                            # unsure person over the zone: don't adopt as baseline
-            update_baseline(z["id"], frame["id"])   # unchanged: follow slow lighting drift
+            # Unchanged → keep the SAME baseline. Refreshing it on every quiet frame would let a slow
+            # change creep in a little per frame and never be seen. Lighting drift eventually crosses
+            # the threshold → one LLM check → "nothing added/removed" → baseline moves then.
             log.info(f"[zones] '{z['name']}' unchanged (diff {frac:.3f} < {ZONE_CHANGE_FRAC})")
             continue
 
@@ -129,7 +134,13 @@ def process_frame(frame, yolo):
         from server import llm
         state = get_zone_state(z["id"])
         known = state["items"] if state else []
+        if _skip_llm_retry(z, crop):
+            continue
         result = llm.compare_zone_crops(base_crop, crop, known, z["name"], hints)
+        if result is None or result["blocked"]:
+            _last_unusable[z["id"]] = (crop, time.time())
+        else:
+            _last_unusable.pop(z["id"], None)
         if result is None:
             log.warning(f"[zones] LLM failed for '{z['name']}' — keeping old baseline, will retry next settled frame")
             continue
@@ -151,15 +162,28 @@ def process_frame(frame, yolo):
         update_baseline(z["id"], frame["id"])
 
 
+def _skip_llm_retry(z, crop):
+    """True if the LLM already said blocked/failed for (almost) this exact picture less than LLM_RETRY_S ago."""
+    prev = _last_unusable.get(z["id"])
+    if prev and time.time() - prev[1] < LLM_RETRY_S and diff_fraction(prev[0], crop) < ZONE_CHANGE_FRAC:
+        log.info(f"[zones] '{z['name']}' same picture as the last blocked/failed LLM call → not asking again yet")
+        return True
+    return False
+
+
 def _first_baseline(z, frame, crop, hints=()):
     """New zone (or after /recalibrate): this clean frame becomes the baseline + first inventory.
     If the LLM fails or says the zone is blocked, no baseline is set → retried on the next settled frame."""
     from server import llm
+    if _skip_llm_retry(z, crop):
+        return
     result = llm.list_zone_items(crop, z["name"], hints)
     if result is None or result["blocked"]:
+        _last_unusable[z["id"]] = (crop, time.time())
         log.info(f"[zones] '{z['name']}' first inventory {'blocked' if result else 'failed'} "
                  f"(frame {frame['id']}) → will retry on the next settled frame")
         return
+    _last_unusable.pop(z["id"], None)
     update_baseline(z["id"], frame["id"])
     update_zone_state(z["id"], result["present"], frame["id"])
     log.info(f"[zones] '{z['name']}' baseline set (frame {frame['id']}), inventory: {result['present']}")

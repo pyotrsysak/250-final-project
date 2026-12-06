@@ -15,8 +15,10 @@ Both return None on any failure; callers then keep the old baseline/state and re
 settled frame instead of logging bogus events.
 
 Provider is chosen by LLM_PROVIDER in .env ('anthropic' default, or 'openai').
-Anthropic path uses structured outputs: the API guarantees the reply is JSON matching SCHEMA, and
-item names are restricted to ITEM_VOCABULARY by an enum — no parsing failures, no invented names.
+Anthropic path uses structured outputs: the API guarantees the reply is JSON matching SCHEMA.
+Item names are OPEN: Claude names any portable item it sees, using our standard names (ITEM_VOCABULARY)
+when they fit and reusing names already recorded for the zone, so "keys" stays "keys" across calls.
+(It used to be a closed enum of 20 items — a lighter in plain view came back as "nothing".)
 """
 
 import os
@@ -35,15 +37,26 @@ MODEL = os.getenv('LLM_MODEL', 'claude-opus-5-5')             # Anthropic model
 EFFORT = os.getenv('LLM_EFFORT', 'low')                       # simple visual check → low effort (fast, cheap)
 OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-4o-mini')
 
-# Items we care about — answers are restricted to these
+# Standard names (preferred by the LLM, offered as take-with chips). Not a hard limit.
 ITEM_VOCABULARY = [
     "keys", "wallet", "airpods case", "charger", "phone",
     "laptop", "water bottle", "glasses", "sunglasses", "watch",
     "backpack", "bag", "umbrella", "headphones", "book", "notebook",
-    "pen", "medication", "id card", "badge",
+    "pen", "medication", "id card", "badge", "lighter", "vape",
+    "lip balm", "earbuds", "remote", "mug", "cup", "tablet", "hat", "cards",
 ]
+# Common synonyms → standard name, so alerts/take-with matching stay consistent
+ALIASES = {
+    "key": "keys", "keyring": "keys", "key ring": "keys", "car keys": "keys", "house keys": "keys",
+    "cell phone": "phone", "smartphone": "phone", "iphone": "phone", "mobile phone": "phone",
+    "airpods": "airpods case", "earbud case": "airpods case", "earbuds case": "airpods case",
+    "phone charger": "charger", "charging cable": "charger", "charger cable": "charger",
+    "eyeglasses": "glasses", "spectacles": "glasses", "bottle": "water bottle",
+    "pills": "medication", "pill bottle": "medication", "medicine": "medication",
+    "credit card": "cards", "card": "cards", "cigarette lighter": "lighter",
+}
 
-_item_list = {"type": "array", "items": {"type": "string", "enum": ITEM_VOCABULARY}}
+_item_list = {"type": "array", "items": {"type": "string"}}
 # "blocked": a hand/arm/body is covering the area → the caller ignores this frame (occlusion check;
 # far better at hands seen from above than YOLO's "person" class).
 COMPARE_SCHEMA = {
@@ -67,18 +80,24 @@ use it only as a pointer to look more carefully, and report only what you can se
 BLOCKED_RULE = """Set "blocked" to true if a hand, arm, body or other large object is covering part of the area in the
 image you are judging, so you can't reliably tell which items are there; otherwise false."""
 
-COMPARE_PROMPT = """These are two crops of the same "{zone}" area in a home, taken by a fixed low-resolution security camera.
-Image 1 is BEFORE (last clean view). Image 2 is AFTER (now).
-Items previously recorded in this area: {known}.
+NAMING = """Report portable personal items: things a person could carry or leave behind (keys, wallet, phone,
+lighter, charger, ...). Not furniture, surfaces, walls, paper towels or packaging. Name each item with a short,
+generic, lowercase name of 1-2 words, using one of these standard names when it fits: {vocab}."""
 
-Which personal items from the allowed list were added, which were removed, and which are present in AFTER?
+COMPARE_PROMPT = """These are two pictures of the same "{zone}" area in a home, taken by a fixed low-resolution security camera.
+Image 1 is BEFORE (last clean view). Image 2 is AFTER (now).
+Items previously recorded in this area: {known}. Use exactly these names again for the same items.
+
+Which items were added, which were removed, and which are present in AFTER?
 Small items matter most (keys, wallet, AirPods case, charger cable/brick). Ignore lighting changes, shadows and
 small shifts of an item that stayed. Only report an item when you can actually see it; when unsure, leave it out.
+""" + NAMING + """
 """ + BLOCKED_RULE.replace("the image you are judging", "AFTER")
 
-LIST_PROMPT = """This is a crop of the "{zone}" area in a home, taken by a fixed low-resolution security camera.
-Which personal items from the allowed list are visible? Small items matter most (keys, wallet, AirPods case,
-charger cable/brick). Only report items you can actually see; when unsure, leave it out.
+LIST_PROMPT = """This is a picture of the "{zone}" area in a home, taken by a fixed low-resolution security camera.
+Which items are visible? Small items matter most (keys, wallet, AirPods case, charger cable/brick).
+Only report items you can actually see; when unsure, leave it out.
+""" + NAMING + """
 """ + BLOCKED_RULE
 
 _client = None
@@ -103,13 +122,15 @@ def _with_hints(prompt, hints):
 
 def compare_zone_crops(before, after, known_items=(), zone_name="zone", hints=()):
     """before/after: JPEG bytes, path, or PIL image of the same zone. Returns dict or None."""
-    prompt = _with_hints(COMPARE_PROMPT.format(zone=zone_name, known=", ".join(known_items) or "none"), hints)
+    prompt = _with_hints(COMPARE_PROMPT.format(zone=zone_name, known=", ".join(known_items) or "none",
+                                               vocab=", ".join(ITEM_VOCABULARY)), hints)
     return _call(prompt, [_jpeg_bytes(before), _jpeg_bytes(after)], COMPARE_SCHEMA, "compare")
 
 
 def list_zone_items(crop, zone_name="zone", hints=()):
     """First inventory of a zone (no baseline yet). Returns {"blocked", "present": [...]} or None."""
-    return _call(_with_hints(LIST_PROMPT.format(zone=zone_name), hints), [_jpeg_bytes(crop)], LIST_SCHEMA, "list")
+    return _call(_with_hints(LIST_PROMPT.format(zone=zone_name, vocab=", ".join(ITEM_VOCABULARY)), hints),
+                 [_jpeg_bytes(crop)], LIST_SCHEMA, "list")
 
 
 def _call(prompt, images, schema, kind):
@@ -173,7 +194,7 @@ def _call_anthropic(prompt, images, schema):
 def _call_openai(prompt, images, schema):
     from openai import OpenAI
     client = OpenAI()
-    content = [{"type": "text", "text": prompt + "\nAllowed items: " + ", ".join(ITEM_VOCABULARY)}]
+    content = [{"type": "text", "text": prompt}]
     content += [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," +
                                                     base64.standard_b64encode(b).decode()}} for b in images]
     response = client.chat.completions.create(
@@ -186,9 +207,15 @@ def _call_openai(prompt, images, schema):
     return _clean(json.loads(response.choices[0].message.content)), usage
 
 
+def normalize_item(name):
+    """'  Car Keys ' → 'keys'; short lowercase names, synonyms mapped to the standard name."""
+    n = " ".join(str(name).lower().strip().split())[:30]
+    return ALIASES.get(n, n)
+
+
 def _clean(d):
-    """Lower-case, keep only vocabulary items, de-duplicate (belt and braces on top of the schema)."""
-    out = {k: sorted({i.lower() for i in v if i.lower() in ITEM_VOCABULARY})
+    """Normalize names (lowercase, synonyms → standard names), de-duplicate."""
+    out = {k: sorted({normalize_item(i) for i in v if str(i).strip()})
            for k, v in d.items() if isinstance(v, list)}
     out["blocked"] = bool(d.get("blocked", False))
     return out

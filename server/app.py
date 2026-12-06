@@ -185,8 +185,8 @@ def _zone_payload(data, partial=False):
             raise ValueError("zone too small")
         out.update(x=x, y=y, w=w, h=h)
     if 'take_with_items' in data or not partial:
-        from server.llm import ITEM_VOCABULARY
-        items = [i for i in data.get('take_with_items', []) if i in ITEM_VOCABULARY]
+        from server.llm import normalize_item
+        items = sorted({normalize_item(i) for i in data.get('take_with_items', []) if str(i).strip()})
         out['take_with_items'] = json.dumps(items)
     return out
 

@@ -188,3 +188,10 @@ in < 2 s, both via `mosquitto_pub` and the dashboard button.
 1. Also compare against a **reference** thumbnail (the scene at the last settled frame). In IDLE, "moving" = big change vs the previous frame **or** vs the reference, so a slow change still trips it.
 2. **Periodic frame every 5 s** while idle, even with no change: the server always has a recent picture, and its zone diff (vs the clean baseline) catches anything the camera-side check missed.
 3. `during` frames at up to 2/s while moving (was 1/s).
+
+## [server] "There's a lighter in frame and it says nothing" (Dec 5, 2026, ~6:40 PM)
+
+- **Cause: closed vocabulary.** Claude's structured output was an enum of 20 items; "lighter" wasn't one, so a lighter in plain view could only come back as `present: []`. The model wasn't the problem (it isn't YOLO's job anymore either).
+- **Fix: open vocabulary.** Claude names any portable item (short, generic, lowercase), using our standard names when they fit (list grew to 30: + lighter, vape, lip balm, earbuds, remote, mug, cup, tablet, hat, cards) and reusing names already recorded for that camera. A small alias map keeps names consistent ("car keys"/"key" → keys, "iPhone" → phone, "AirPods" → airpods case). Setup page chips = standard names + anything Claude has seen there. Test on the real frame: `['lighter']`, paper towel correctly ignored.
+- **Baseline creep (same class of bug as the firmware one):** every "unchanged" frame used to replace the baseline, so a change slower than 3% per frame could sneak in unseen. Now the baseline only moves after the LLM has looked.
+- **Cost leak:** with a frame every 5 s, a view the LLM calls "blocked" (hand resting on the desk, camera pointed at the ceiling) cost one call per frame (~12/min). Now: same picture as the last blocked/failed call → don't ask again for 60 s (`ZONE_LLM_RETRY_S`). Verified live: one call, then skipped.

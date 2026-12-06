@@ -66,7 +66,7 @@
                     <input type="text" value="${esc(d.name)}" maxlength="40" placeholder="e.g. desk, nightstand, door tray"
                            oninput="draft[${z.id}].name = this.value">
                     <label>Alert me if I leave without:</label>
-                    <div class="chips">${VOCAB.map(i => `<span class="chip ${d.items.has(i) ? 'on' : ''}"
+                    <div class="chips">${[...new Set([...z.items, ...d.items, ...VOCAB])].map(i => `<span class="chip ${d.items.has(i) ? 'on' : ''}"
                         data-zone="${z.id}" data-item="${esc(i)}" onclick="toggle(this)">${esc(i)}</span>`).join('')}</div>
                     <div class="row">
                         <button class="act" onclick="save(${z.id})">Save</button>
