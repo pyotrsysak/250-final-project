@@ -1,0 +1,152 @@
+{# Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team. #}
+{% extends "base.html" %}
+{% block title %}Stats · Did I Forget It?{% endblock %}
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1>How the system is doing</h1>
+        <p>Measured from real use: how much the cameras filter, how fast Claude and the alerts are, and how accurate detection is.</p>
+    </div>
+    <div class="seg" id="win">
+        <button data-h="1">Last hour</button><button data-h="24" class="on">Last 24 h</button><button data-h="0">All time</button>
+    </div>
+</div>
+
+<div class="tiles" id="tiles"></div>
+
+<div class="panels">
+    <div class="panel"><h3>Where the frames go</h3>
+        <div class="note">Each step is much smaller than the one before: only real changes reach Claude, only important events reach your phone.</div>
+        <div id="funnel"></div></div>
+    <div class="panel"><h3>Claude calls per hour</h3>
+        <div class="note" id="llmnote"></div>
+        <div id="perhour"></div><div class="tip" id="tip"></div></div>
+</div>
+<div class="panels">
+    <div class="panel"><h3>Detection accuracy</h3>
+        <div class="note">Labeled trials from <code>tools/trials.py</code>: you do something, the system's answer is checked against it.</div>
+        <div id="trials"></div></div>
+    <div class="panel"><h3>What happened</h3>
+        <div class="note">Events logged in this window. Everything is logged; only alerts are pushed to your phone.</div>
+        <table class="m" id="evtable"></table></div>
+</div>
+<div class="panels">
+    <div class="panel"><h3>Cameras</h3>
+        <div class="note">Captured / sent are each camera's own counters since it last booted (on-camera change detection).</div>
+        <table class="m" id="camtable"></table></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const fmt = n => n == null ? '–' : n.toLocaleString();
+const secs = ms => ms == null ? '–' : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
+let hours = 24;
+
+function tile(lbl, val, sub) { return `<div class="tile"><div class="lbl">${lbl}</div><div class="val">${val}</div><div class="sub">${sub}</div></div>`; }
+
+// Horizontal bars, one series (no legend): value + share of the step above as direct labels
+function funnel(stages) {
+    const W = 540, rowH = 36, labelW = 200, max = Math.max(1, ...stages.map(s => s.n));
+    const rows = stages.map((s, i) => {
+        const y = i * rowH, w = Math.max(4, (W - labelW - 110) * s.n / max);
+        const prev = i ? stages[i - 1].n : 0;
+        const share = s.share && prev ? ` (${(100 * s.n / prev).toFixed(s.n / prev < 0.1 ? 1 : 0)}%)` : '';
+        return `<text x="0" y="${y + 22}">${esc(s.stage)}</text>
+            <path class="bar" d="M${labelW},${y + 9} h${w - 4} a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h${-(w - 4)} z"/>
+            <text class="v" x="${labelW + w + 8}" y="${y + 22}">${fmt(s.n)}<tspan class="dim">${share}</tspan></text>`;
+    }).join('');
+    return `<svg class="chart" viewBox="0 0 ${W} ${stages.length * rowH}" width="100%" role="img" aria-label="Frames at each processing step">${rows}</svg>`;
+}
+
+// Columns per hour with a hover tooltip (one series, so the title names it)
+function perHour(ph) {
+    const n = ph.counts.length, W = 540, H = 160, padL = 30, padB = 20, max = Math.max(1, ...ph.counts);
+    const step = (W - padL) / n, bw = Math.max(2, step - 2);
+    const ticks = [...new Set([0, Math.ceil(max / 2), max])];
+    const grid = ticks.map(t => { const y = H - padB - (H - padB - 8) * t / max;
+        return `<line class="grid" x1="${padL}" x2="${W}" y1="${y}" y2="${y}"/><text x="0" y="${y + 4}">${t}</text>`; }).join('');
+    const bars = ph.counts.map((c, i) => {
+        const h = (H - padB - 8) * c / max, x = padL + i * step + 1;
+        const t0 = new Date((ph.start + i * 3600) * 1000);
+        const label = `${t0.toLocaleString([], {weekday: 'short', hour: 'numeric'})}: ${c} call${c === 1 ? '' : 's'}`;
+        const r = Math.min(4, h / 2, bw / 2);
+        const bar = c ? `<path class="bar" d="M${x},${H - padB} v${-(h - r)} a${r},${r} 0 0 1 ${r},${-r} h${bw - 2 * r} a${r},${r} 0 0 1 ${r},${r} v${h - r} z"/>` : '';
+        return `${bar}<rect class="hit" x="${padL + i * step}" y="0" width="${step}" height="${H - padB}" data-tip="${esc(label)}"/>`;
+    }).join('');
+    const first = new Date(ph.start * 1000).toLocaleString([], {weekday: 'short', hour: 'numeric'});
+    return `<svg class="chart" viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Claude calls per hour">${grid}${bars}
+            <text x="${padL}" y="${H - 4}">${first}</text><text x="${W}" y="${H - 4}" text-anchor="end">now</text></svg>`;
+}
+
+function trialsView(rows) {
+    if (!rows.length) return `<p class="empty">No trials yet. With a camera calibrated, run<br>
+        <code>venv/bin/python tools/trials.py --cam 2 --n 30</code></p>`;
+    const by = {};
+    for (const r of rows) (by[r.action] = by[r.action] || []).push(r);
+    const NAMES = {add: 'Item put down', remove: 'Item taken away', none: 'Hand in, nothing changed'};
+    const med = a => { if (!a.length) return null; const v = [...a].sort((x, y) => x - y); return v[Math.floor((v.length - 1) / 2)]; };
+    const lines = ['add', 'remove', 'none'].filter(a => by[a]).map(act => {
+        const rs = by[act], ok = rs.filter(r => r.correct).length;
+        const lat = med(rs.filter(r => r.correct && r.latency_s != null).map(r => r.latency_s));
+        return `<tr><td>${NAMES[act]}</td><td class="num">${ok} / ${rs.length}</td>
+                <td class="num"><b>${(100 * ok / rs.length).toFixed(0)}%</b></td><td class="num">${lat == null ? '–' : lat.toFixed(1) + ' s'}</td></tr>`;
+    }).join('');
+    const ok = rows.filter(r => r.correct).length;
+    return `<table class="m"><tr><th>Trial</th><th class="num">Correct</th><th class="num">Accuracy</th><th class="num">Median time to detect</th></tr>
+        ${lines}<tr><td><b>All trials</b></td><td class="num"><b>${ok} / ${rows.length}</b></td>
+        <td class="num"><b>${(100 * ok / rows.length).toFixed(0)}%</b></td><td></td></tr></table>`;
+}
+
+const EVNAMES = [['item_added', 'Item appeared'], ['item_removed', 'Item taken'], ['forgotten_item', 'Forgotten-item reminders'],
+                 ['departure', 'Left home'], ['home', 'Came home'], ['intrusion', 'Someone home while away'],
+                 ['person_entered', 'Person seen on camera'], ['battery_low', 'Laptop battery low'], ['unplugged', 'Laptop unplugged']];
+
+async function loadMetrics() {
+    let d;
+    try { d = await api('/api/metrics?hours=' + hours); } catch (e) { console.error(e); return; }
+    const oc = d.on_camera, l = d.llm_ms, a = d.alert_latency_ms, y = d.yolo_ms, tok = d.llm_input_tokens;
+    document.getElementById('tiles').innerHTML = [
+        tile('Frames filtered out on the cameras', oc.saved_pct == null ? '–' : oc.saved_pct + '%', `${fmt(oc.sent)} sent of ${fmt(oc.captured)} captured (since boot)`),
+        tile('Claude answer time', secs(l.median), `median · p95 ${secs(l.p95)} · ${fmt(l.n)} calls`),
+        tile('Alert reaches your phone', secs(a.median), `median · p95 ${secs(a.p95)} · ${fmt(a.n)} alerts`),
+        tile('YOLO person check', secs(y.median), `per frame · median · p95 ${secs(y.p95)}`),
+        tile('Claude input per call', tok.median == null ? '–' : fmt(Math.round(tok.median)), `tokens, median · ${d.llm_failures} failed calls`),
+    ].join('');
+    document.getElementById('funnel').innerHTML = funnel(d.funnel);
+    const calls = d.llm_per_hour.counts.reduce((x, z) => x + z, 0);
+    document.getElementById('llmnote').textContent = `${calls} calls in the last ${d.llm_per_hour.counts.length} h. A quiet desk costs nothing; spikes are testing.`;
+    document.getElementById('perhour').innerHTML = perHour(d.llm_per_hour);
+    const ev = d.events || {};
+    const evRows = EVNAMES.filter(([k]) => ev[k]).map(([k, name]) => `<tr><td>${name}</td><td class="num">${fmt(ev[k])}</td></tr>`).join('');
+    document.getElementById('evtable').innerHTML = evRows ? `<tr><th>Event</th><th class="num">Count</th></tr>${evRows}`
+        : '<tr><td class="muted">Nothing in this window.</td></tr>';
+    document.getElementById('camtable').innerHTML = `<tr><th>Camera</th><th>Status</th><th class="num">Wi-Fi signal</th>
+        <th class="num">Captured</th><th class="num">Sent</th><th class="num">Filtered on camera</th><th class="num">Frames received</th></tr>` +
+        d.cameras.map(c => `<tr><td>${esc(c.name)}</td><td><span class="dot ${c.online ? 'on' : 'off'}">${c.online ? 'Live' : 'Offline'}</span></td>
+            <td class="num">${c.rssi == null ? '–' : c.rssi + ' dBm'}</td><td class="num">${fmt(c.captured)}</td><td class="num">${fmt(c.sent)}</td>
+            <td class="num">${c.captured ? (100 * (1 - c.sent / c.captured)).toFixed(1) + '%' : '–'}</td>
+            <td class="num" title="${esc(Object.entries(c.kinds).map(([k, v]) => k + ' ' + v).join(', '))}">${fmt(c.frames)}</td></tr>`).join('');
+    document.getElementById('trials').innerHTML = trialsView(d.trials || []);
+}
+
+document.getElementById('win').addEventListener('click', e => {
+    if (!e.target.dataset.h) return;
+    hours = +e.target.dataset.h;
+    document.querySelectorAll('#win button').forEach(b => b.classList.toggle('on', b === e.target));
+    loadMetrics();
+});
+const tip = document.getElementById('tip'), ph = document.getElementById('perhour');
+ph.addEventListener('mousemove', e => {
+    const t = e.target.dataset?.tip;
+    if (!t) { tip.style.display = 'none'; return; }
+    const box = ph.parentElement.getBoundingClientRect();
+    tip.textContent = t; tip.style.display = 'block';
+    tip.style.left = (e.clientX - box.left + 12) + 'px'; tip.style.top = (e.clientY - box.top - 30) + 'px';
+});
+ph.addEventListener('mouseleave', () => tip.style.display = 'none');
+pollStatus();
+loadMetrics();
+setInterval(loadMetrics, 10000);
+</script>
+{% endblock %}

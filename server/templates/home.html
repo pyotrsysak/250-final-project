@@ -1,0 +1,234 @@
+{# Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team. #}
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1>Your things</h1>
+        <p id="summary">Loading…</p>
+    </div>
+</div>
+<div class="home-grid">
+    <section class="cams" id="cams"></section>
+    <aside class="feed">
+        <div class="feed-head"><h3>What's been happening</h3><a href="/history">All history →</a></div>
+        <div class="feed-list" id="feed"><p class="empty">Loading…</p></div>
+    </aside>
+</div>
+
+<!-- Camera editor: name, what to alert on, calibration -->
+<div class="scrim" id="scrim" onclick="closeEditor()"></div>
+<aside class="drawer" id="drawer" aria-label="Edit camera">
+    <header><h2 id="edTitle">Edit camera</h2><button class="btn ghost" onclick="closeEditor()" aria-label="Close">✕</button></header>
+    <div class="content">
+        <div class="field">
+            <div class="label">What does this camera watch?</div>
+            <input id="edName" type="text" maxlength="40" placeholder="Desk, nightstand, door tray…">
+            <div class="hint">Used in alerts: "You left your keys on the <i>desk</i>".</div>
+        </div>
+        <div>
+            <div class="label">When I leave, remind me about…</div>
+            <div class="switch-row" id="edAny" onclick="toggleAny()">
+                <div class="switch"></div>
+                <div><b>Anything left on this surface</b><span>Every object that wasn't there when you calibrated counts: pens, keys, whatever.</span></div>
+            </div>
+            <div class="label" style="margin-top:16px">…or only these items</div>
+            <div class="pick" id="edPick"></div>
+            <div class="field" style="margin-top:10px">
+                <input id="edAdd" type="search" placeholder="Add another item and press Enter">
+            </div>
+        </div>
+        <div>
+            <div class="label">Calibration</div>
+            <div class="calib-state" id="edCalib"></div>
+            <ol class="steps">
+                <li>Take everything off the surface.</li>
+                <li>Press <b>Calibrate now</b> and keep your hands out of view for a few seconds.</li>
+                <li>Put your things back. Anything that isn't in the empty picture gets noticed.</li>
+            </ol>
+            <button class="btn" onclick="calibrate(ed.zoneId)">Calibrate now</button>
+        </div>
+    </div>
+    <footer>
+        <span class="msg" id="edMsg"></span>
+        <button class="btn ghost" onclick="closeEditor()">Cancel</button>
+        <button class="btn primary" onclick="saveEditor()">Save</button>
+    </footer>
+</aside>
+{% endblock %}
+
+{% block scripts %}
+<script>
+let LIVE = null, VOCAB = [];
+const signal = r => r == null ? '' : r > -60 ? 'strong signal' : r > -70 ? 'ok signal' : 'weak signal';
+
+function zoneOf(cam) {
+    return cam.zones.find(z => z.preset === (cam.frame ? cam.frame.preset : 0)) || cam.zones[0];
+}
+function watchOf(z) {
+    const w = typeof z.take_with_items === 'string' ? JSON.parse(z.take_with_items || '[]') : (z.take_with_items || []);
+    return {any: w.includes('anything'), items: w.filter(i => i !== 'anything')};
+}
+
+// Card body as an HTML string. Relative times are empty [data-ago] spans (filled by tickAgo), so the
+// string only changes when something real changes, and only then is the card re-rendered.
+function cardBody(cam) {
+    const z = zoneOf(cam);
+    if (!z) return `<div class="cam-title"><h2>Camera ${cam.id}</h2></div><p class="muted">Waiting for its first picture…</p>`;
+    const w = watchOf(z), items = z.items || [];
+    const isWatched = i => w.any || w.items.includes(i);
+    const chips = items.length
+        ? `<div class="items">${items.map(i => `<span class="item ${isWatched(i) ? 'watched' : ''}">${isWatched(i) ? '🔔 ' : ''}${esc(i)}</span>`).join('')}</div>`
+        : `<div class="clear-note">${z.calibrated ? 'Nothing here: the surface looks just like its calibration.' : '–'}</div>`;
+    const alertsOn = w.any ? '<b>anything</b> left here'
+        : w.items.length ? `<b>${w.items.map(esc).join(', ')}</b>` : '<b>nothing</b> (reminders off)';
+    let notice = '';
+    if (!cam.online) {
+        notice = `<div class="notice bad"><span>⚪</span><div class="grow">Offline since <span data-ago="${cam.last_seen || 0}"></span>. Showing the last thing it saw; it won't send reminders until it's back.</div></div>`;
+    } else if (!z.calibrated) {
+        notice = `<div class="notice warn"><span>⚠️</span><div class="grow">Not calibrated yet: clear the surface, then calibrate.</div>
+                  <button class="btn" onclick="calibrate(${z.id})">Calibrate</button></div>`;
+    } else if (z.calib_stale) {
+        notice = `<div class="notice warn"><span>⚠️</span><div class="grow">The view is ${Math.round(z.calib_diff * 100)}% different from its calibration. Did the camera move?</div>
+                  <button class="btn" onclick="openEditor(${cam.id})">Fix</button></div>`;
+    }
+    return `
+        <div class="cam-title">
+            <div><h2>${esc(cap(z.name))}</h2><div class="sub">Camera ${cam.id}${cam.online && cam.rssi != null ? ' · ' + signal(cam.rssi) : ''}</div></div>
+            <span class="dot ${cam.online ? 'on' : 'off'}">${cam.online ? 'Live' : 'Offline'}</span>
+        </div>
+        <div><div class="label">On it now</div>${chips}</div>
+        <div class="alerts-line">🔔 Reminds you about ${alertsOn}</div>
+        ${notice}
+        <div class="cam-actions">
+            <button class="btn" onclick="openEditor(${cam.id})">Edit</button>
+            <button class="btn ghost" onclick="snap(${cam.id})" ${cam.online ? '' : 'disabled'}>Refresh photo</button>
+        </div>`;
+}
+
+function upsertCard(cam) {
+    const grid = document.getElementById('cams');
+    let el = document.getElementById('cam-' + cam.id);
+    if (!el) {
+        el = document.createElement('article');
+        el.className = 'cam'; el.id = 'cam-' + cam.id;
+        el.innerHTML = `<div class="photo"><img alt=""><div class="noimg">No picture yet</div><span class="badge upd"></span></div><div class="cam-body"></div>`;
+        grid.appendChild(el);
+    }
+    el.classList.toggle('offline', !cam.online);
+    const img = el.querySelector('img'), f = cam.frame;
+    if (f && img.dataset.fid != f.id) { img.src = f.url; img.dataset.fid = f.id; }   // swap only on a new frame: no flicker
+    img.style.display = f ? '' : 'none';
+    el.querySelector('.noimg').style.display = f ? 'none' : '';
+    const upd = el.querySelector('.upd');
+    upd.style.display = f ? '' : 'none';
+    if (f && upd.dataset.ts != f.ts) { upd.innerHTML = `Updated <span data-ago="${f.ts}"></span>`; upd.dataset.ts = f.ts; }
+    const body = el.querySelector('.cam-body'), html = cardBody(cam);
+    if (body.dataset.sig !== html) { body.innerHTML = html; body.dataset.sig = html; }
+}
+
+async function refresh() {
+    try {
+        LIVE = await api('/api/live');
+        renderStatus(LIVE.away, LIVE.presence);
+        if (!LIVE.cameras.length) {
+            document.getElementById('cams').innerHTML = '<p class="empty">No cameras yet. Power one on and it shows up here.</p>';
+        } else {
+            LIVE.cameras.forEach(upsertCard);
+        }
+        const online = LIVE.cameras.filter(c => c.online).length;
+        const things = LIVE.cameras.reduce((n, c) => n + ((zoneOf(c) || {}).items || []).length, 0);
+        const attention = LIVE.cameras.filter(c => { const z = zoneOf(c); return c.online && z && (!z.calibrated || z.calib_stale); }).length;
+        document.getElementById('summary').textContent =
+            `${online} of ${LIVE.cameras.length} cameras live · ${things} thing${things === 1 ? '' : 's'} on surfaces` +
+            (attention ? ` · ${attention} need${attention === 1 ? 's' : ''} attention` : '');
+        tickAgo();
+    } catch (e) { console.error(e); }
+}
+
+async function refreshFeed() {
+    try {
+        const evs = (await api('/api/events?limit=60')).filter(e => !describe(e).noise).slice(0, 18);
+        document.getElementById('feed').innerHTML = evs.length ? evs.map(e => {
+            const d = describe(e);
+            return `<div class="ev"><div class="ico ${d.tone}">${d.ico}</div>
+                <div class="txt">${d.text}<small><span data-ago="${e.ts}"></span>${d.sub ? ' · ' + d.sub : ''}${e.notified ? ' · <span class="sent">📲 sent to phone</span>' : ''}</small></div>
+                ${e.frame_url ? `<a href="${e.frame_url}" target="_blank"><img class="thumb" src="${e.frame_url}" loading="lazy" alt=""></a>` : '<span></span>'}</div>`;
+        }).join('') : '<p class="empty">Nothing yet. Put something in front of a camera.</p>';
+        tickAgo();
+    } catch (e) { console.error(e); }
+}
+
+// ---------- editor ----------
+const ed = {camId: null, zoneId: null, any: false, items: new Set(), extra: []};
+function openEditor(camId) {
+    const cam = LIVE.cameras.find(c => c.id === camId), z = zoneOf(cam), w = watchOf(z);
+    Object.assign(ed, {camId, zoneId: z.id, any: w.any, items: new Set(w.items), extra: []});
+    document.getElementById('edTitle').textContent = `${cap(z.name)} · camera ${camId}`;
+    document.getElementById('edName').value = z.name;
+    document.getElementById('edMsg').textContent = '';
+    renderEditor();
+    document.getElementById('scrim').classList.add('open');
+    document.getElementById('drawer').classList.add('open');
+}
+function closeEditor() {
+    document.getElementById('scrim').classList.remove('open');
+    document.getElementById('drawer').classList.remove('open');
+    ed.camId = null;
+}
+function renderEditor() {
+    const cam = LIVE.cameras.find(c => c.id === ed.camId), z = zoneOf(cam);
+    document.getElementById('edAny').classList.toggle('on', ed.any);
+    // Things seen here first, then what's selected, then the standard names
+    const names = [...new Set([...(z.items || []), ...(z.seen_items || []), ...ed.items, ...ed.extra, ...VOCAB])];
+    const pick = document.getElementById('edPick');
+    pick.classList.toggle('disabled', ed.any);
+    pick.innerHTML = names.map(n => `<button class="${ed.items.has(n) ? 'on' : ''}" data-n="${esc(n)}">${esc(n)}</button>`).join('');
+    const c = document.getElementById('edCalib');
+    c.className = 'calib-state ' + (z.calibrated && !z.calib_stale ? 'ok' : 'warn');
+    c.textContent = !z.calibrated ? '⚠ Not calibrated: the next still picture becomes the empty background.'
+        : z.calib_stale ? `⚠ The view is ${Math.round(z.calib_diff * 100)}% different from the calibration. If the camera moved, recalibrate.`
+        : '✓ Calibrated on the empty surface.';
+}
+function toggleAny() { ed.any = !ed.any; renderEditor(); }
+document.getElementById('edPick').addEventListener('click', e => {
+    const n = e.target.dataset && e.target.dataset.n;
+    if (!n) return;
+    ed.items.has(n) ? ed.items.delete(n) : ed.items.add(n);
+    e.target.classList.toggle('on');
+});
+document.getElementById('edAdd').addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    const n = e.target.value.trim().toLowerCase();
+    if (!n) return;
+    ed.extra.unshift(n); ed.items.add(n); ed.any = false; e.target.value = '';
+    renderEditor();
+});
+async function saveEditor() {
+    const name = document.getElementById('edName').value.trim();
+    if (!name) { document.getElementById('edMsg').textContent = 'Give it a name first'; return; }
+    const take = [...(ed.any ? ['anything'] : []), ...ed.items];
+    try {
+        await api(`/api/zones/${ed.zoneId}`, {method: 'PUT', body: JSON.stringify({name, take_with_items: take})});
+        closeEditor(); toast('Saved'); refresh();
+    } catch (e) { document.getElementById('edMsg').textContent = e.message; }
+}
+async function calibrate(zoneId) {
+    if (!confirm('Is the surface clear? The next still picture becomes the empty background, and anything that shows up later gets noticed.')) return;
+    await api('/api/recalibrate', {method: 'POST', body: JSON.stringify({zone_id: zoneId})});
+    toast('Calibrating: keep your hands out of view for a few seconds');
+    setTimeout(refresh, 500);
+}
+async function snap(camId) {
+    try { await api(`/api/snap/${camId}`, {method: 'POST'}); toast('Asked the camera for a fresh photo'); }
+    catch (e) { toast('Could not reach the camera: ' + e.message); }
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeEditor(); });
+
+(async () => {
+    try { VOCAB = await api('/api/vocab'); } catch (e) {}
+    refresh(); refreshFeed();
+    setInterval(refresh, 2000);
+    setInterval(refreshFeed, 5000);
+})();
+</script>
+{% endblock %}

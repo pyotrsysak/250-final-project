@@ -255,3 +255,18 @@ cam 2 watching only the lighter (cup and spoon also on the desk):
 **Bug: stale alert from an offline camera.** The same departure also sent "You left your hair tie on the cam3!": cam 3 had been unplugged since the night before, and the check used its last known state. Fix: the forgotten-item check skips cameras that are offline (not heard from in 30 s).
 
 **Dashboard:** the away/home pills and the Set away / I'm home button now work on every tab (they only worked on Live).
+
+## [server] Dashboard redesign: Home / History / Stats (Dec 6, 2026, ~2:30 PM)
+
+**Why:** the old dashboard was four tabs of debug output (Live with YOLO boxes and frame ids, a separate Setup page with a zone editor, a raw Events list, Metrics). It answered "what is the server doing?", not the user's questions: *what's on my desk right now, which things will it remind me about, did anything happen while I was out?*
+
+**Now three pages on one shared layout** (`templates/base.html`, `static/app.css`, `static/common.js`):
+- **Top bar on every page:** Home / Away state (with "alerts in 25 s" while arming), who's home from live location, and one **I'm leaving / I'm back** button.
+- **Home:** a card per camera with its latest photo, **what's on it now** (🔔 on the ones it reminds you about), what it reminds you about, and warnings in plain words (offline since…, not calibrated, camera moved → recalibrate). **Edit** opens a side panel: name, "Anything left on this surface" switch or pick specific items (chips: standard names + everything ever seen on that camera + type your own), and calibration steps with a **Calibrate now** button. **Refresh photo** asks the camera for a snap over MQTT (`POST /api/snap/<cam>`). Right column: a live "What's been happening" feed in sentences ("You left your lighter on Desk", "Lighter was taken from Desk"), routine person-seen events hidden.
+- **History:** grouped by day, filters (All / Items / Alerts / Home & away / People seen), camera, item search, photos open full size, 📲 sent badge, "Show older" paging (`/api/events` gained `types`, `cam`, `before`).
+- **Stats:** the metrics page, restyled: tiles (on-camera filtering, Claude/alert/YOLO latency, tokens), frame funnel, Claude calls per hour, trial accuracy, event counts, per-camera counters.
+- Light and dark mode follow the OS. Cards update in place (the photo only swaps when there's a new frame), so nothing flickers on the 2 s poll. Old URLs (`/zones`, `/events`, `/metrics`) redirect.
+
+**Bug caught in the browser:** the page layout class `.home` also matched the "🏠 Home" status chip (`chip-state home`) and turned it into a 440 px grid. Renamed the layout to `.home-grid`.
+
+**Also:** `tools/trials.py` runs labeled accuracy trials: it picks a balanced random sequence (put an item down / take one away / reach in and touch nothing), you do it, it checks what the system concluded after the confirmation look and records correct/incorrect + time to detect in a new `trials` table (shown on Stats). `tools/metrics_report.py` prints the write-up numbers (text or `--md` table; medians/p95 by nearest rank, same as the Stats page). `./run_all.sh` for demo day: warns if the Mac isn't on the hotspot (cameras would show offline) or the server is already running, keeps the Mac awake (`caffeinate -i`: one logged Claude call took 51 minutes, most likely the laptop sleeping mid-call; it's why the Stats page uses medians), starts everything and opens the dashboard.

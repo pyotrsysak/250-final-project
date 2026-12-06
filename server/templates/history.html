@@ -1,0 +1,132 @@
+{# Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team. #}
+{% extends "base.html" %}
+{% block title %}History · Did I Forget It?{% endblock %}
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1>History</h1>
+        <p>Everything the system noticed, newest first. Items marked <span class="sentb" style="font-size:11px">📲 sent</span> were pushed to your phone.</p>
+    </div>
+</div>
+
+<div class="filters">
+    <div class="seg" id="cat">
+        <button data-c="all" class="on">All</button>
+        <button data-c="items">Items</button>
+        <button data-c="alerts">Alerts</button>
+        <button data-c="presence">Home &amp; away</button>
+        <button data-c="people">People seen</button>
+    </div>
+    <select id="fcam"><option value="">All cameras</option></select>
+    <input id="fitem" type="search" placeholder="Search an item, e.g. keys">
+    <span class="count" id="count"></span>
+</div>
+
+<div id="days"><p class="empty">Loading…</p></div>
+<div class="more"><button class="btn" id="older" style="display:none" onclick="load(true)">Show older</button></div>
+<div class="lightbox" id="lb" onclick="this.classList.remove('open')"><img alt=""></div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+// Filters map to event types (server/rules.py + zones.py write these). Person seen/gone is routine,
+// so it only shows under "People seen".
+const CATS = {
+    all: 'item_added,item_removed,forgotten_item,intrusion,battery_low,unplugged,departure,home',
+    items: 'item_added,item_removed',
+    alerts: 'forgotten_item,intrusion,battery_low,unplugged',
+    presence: 'departure,home',
+    people: 'person_entered,person_left',
+};
+const PAGE = 150;
+let cat = 'all', events = [];
+
+function dayLabel(ts) {
+    const d = new Date(ts * 1000), t = new Date(), y = new Date(); y.setDate(t.getDate() - 1);
+    if (d.toDateString() === t.toDateString()) return 'Today';
+    if (d.toDateString() === y.toDateString()) return 'Yesterday';
+    return d.toLocaleDateString([], {weekday: 'long', month: 'short', day: 'numeric'});
+}
+
+function row(e) {
+    const x = describe(e), d = e.details || {};
+    let sub = x.sub || '';
+    if (!sub && e.type === 'item_added') sub = 'New in the picture';
+    if (!sub && e.type === 'item_removed') sub = 'No longer in the picture';
+    if (!sub && e.type === 'forgotten_item') sub = 'Still there when you left';
+    const t = new Date(e.ts * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+    return `<div class="row">
+        <span class="time" title="${esc(new Date(e.ts * 1000).toLocaleString())}">${t}</span>
+        <span class="ico ${x.tone}">${x.ico}</span>
+        <span class="txt">${x.text}<small>${esc(sub)}</small></span>
+        <span class="sentcol">${e.notified ? '<span class="sentb" title="Pushed to Telegram">📲 sent</span>' : ''}</span>
+        ${e.frame_url ? `<img src="${e.frame_url}" loading="lazy" alt="photo" data-full="${e.frame_url}">` : '<span></span>'}
+    </div>`;
+}
+
+function render() {
+    const box = document.getElementById('days');
+    if (!events.length) {
+        box.innerHTML = `<p class="empty">${document.getElementById('fitem').value.trim() || document.getElementById('fcam').value
+            ? 'Nothing matches these filters.' : 'Nothing here yet.'}</p>`;
+    } else {
+        const groups = [];
+        for (const e of events) {
+            const k = dayLabel(e.ts);
+            if (!groups.length || groups[groups.length - 1].k !== k) groups.push({k, list: []});
+            groups[groups.length - 1].list.push(e);
+        }
+        box.innerHTML = groups.map(g => `<section class="day"><h3>${g.k}</h3><div class="list">${g.list.map(row).join('')}</div></section>`).join('');
+    }
+    document.getElementById('count').textContent = events.length ? `${events.length} shown` : '';
+}
+
+async function load(older = false) {
+    const q = new URLSearchParams({limit: PAGE, types: CATS[cat]});
+    const cam = document.getElementById('fcam').value, item = document.getElementById('fitem').value.trim();
+    if (cam) q.set('cam', cam);
+    if (item) q.set('item', item);
+    if (older && events.length) q.set('before', events[events.length - 1].ts);
+    try {
+        const got = await api('/api/events?' + q);
+        events = older ? events.concat(got) : got;
+        document.getElementById('older').style.display = got.length === PAGE ? '' : 'none';
+        render();
+    } catch (e) { console.error(e); }
+}
+
+// Refresh in the background only if the user is looking at the newest page and not typing
+async function refresh() {
+    if (document.activeElement?.id === 'fitem' || events.length > PAGE) return;
+    await load();
+}
+
+document.getElementById('cat').addEventListener('click', e => {
+    const c = e.target.dataset.c; if (!c) return;
+    cat = c;
+    document.querySelectorAll('#cat button').forEach(b => b.classList.toggle('on', b === e.target));
+    load();
+});
+document.getElementById('fcam').addEventListener('change', () => load());
+let typing;
+document.getElementById('fitem').addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(load, 250); });
+document.getElementById('days').addEventListener('click', e => {
+    const src = e.target.dataset?.full; if (!src) return;
+    const lb = document.getElementById('lb'); lb.querySelector('img').src = src; lb.classList.add('open');
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') document.getElementById('lb').classList.remove('open'); });
+
+(async () => {   // camera names for the filter
+    try {
+        const live = await api('/api/live');
+        document.getElementById('fcam').innerHTML += live.cameras.map(c => {
+            const z = c.zones.find(z => z.preset === 0) || c.zones[0];
+            return `<option value="${c.id}">${esc(cap(z ? z.name : c.name))} (camera ${c.id})</option>`;
+        }).join('');
+    } catch (e) { console.error(e); }
+})();
+pollStatus();
+load();
+setInterval(refresh, 8000);
+</script>
+{% endblock %}

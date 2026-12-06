@@ -91,3 +91,17 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- Labeled accuracy trials (tools/trials.py): what the user did vs what the system concluded
+CREATE TABLE IF NOT EXISTS trials (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          REAL NOT NULL,
+    cam_id      INTEGER,
+    action      TEXT NOT NULL,        -- add | remove | none
+    item        TEXT,                 -- the item the user placed/removed (NULL for none)
+    correct     INTEGER NOT NULL,     -- 1 if the final state matches what the user did
+    latency_s   REAL,                 -- user pressed Enter -> state first matched
+    detected    TEXT,                 -- JSON: objects the system listed at the end of the trial
+    spurious    TEXT,                 -- JSON: item events that should not have happened
+    notes       TEXT
+);

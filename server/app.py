@@ -9,7 +9,7 @@ import json
 import logging
 from pathlib import Path
 
-from flask import Flask, request, jsonify, render_template, send_from_directory
+from flask import Flask, request, jsonify, render_template, send_from_directory, redirect
 from dotenv import load_dotenv
 
 # Add project root to path so we can import server modules
@@ -46,7 +46,7 @@ def _init():
 
     # Start the YOLO worker (loads + warms up the model in its own thread)
     from server import pipeline, zones
-    zones.ensure_camera_zones()   # one full-frame zone per camera (named on the Setup page)
+    zones.ensure_camera_zones()   # one full-frame zone per camera (named on the Home page)
     pipeline.start()
     zones.start()   # zone diff + LLM worker (fed by the pipeline)
     from server import rules
@@ -136,28 +136,124 @@ def receive_frame():
 # ============================================================
 @app.route('/')
 def dashboard():
-    """Live view. The page itself is static; JS polls /api/live every second."""
-    return render_template('index.html', page='live', events=[])
+    """Home: every camera (photo, what's on it now, what it reminds you about, edit/calibrate) and
+    recent activity. Static page; JS polls /api/live every 2 s."""
+    return render_template('home.html', page='home')
 
 
+@app.route('/history')
+def history_page():
+    return render_template('history.html', page='history')
+
+
+@app.route('/stats')
+def stats_page():
+    """System numbers (bandwidth filtering, Claude/alert latency, accuracy trials): for the write-up."""
+    return render_template('stats.html', page='stats')
+
+
+# Old addresses (bookmarks, the video script) → new pages
 @app.route('/zones')
 def zones_page():
-    """Zones editor: draw zones on the latest frame, pick take-with items, recalibrate."""
-    return render_template('zones.html', page='zones')
+    return redirect('/')
 
 
 @app.route('/events')
 def events_page():
-    from server.db import get_db
-    db = get_db()
-    types = [r[0] for r in db.execute("SELECT DISTINCT type FROM events ORDER BY type").fetchall()]
-    db.close()
-    return render_template('index.html', cameras=[], event_types=types, page='events')
+    return redirect('/history')
 
 
 @app.route('/metrics')
 def metrics_page():
-    return render_template('index.html', cameras=[], events=[], page='metrics')
+    return redirect('/stats')
+
+
+@app.route('/api/snap/<int:cam_id>', methods=['POST'])
+def api_snap(cam_id):
+    """Dashboard "Refresh photo": ask the camera for an immediate frame (same as Telegram /snap)."""
+    from server import mqtt_bridge
+    mqtt_bridge.send_cam_command(cam_id, {"snap": True})
+    return jsonify({"ok": True})
+
+
+def _stats(vals):
+    """count / median / p95 / max of a list (median+p95, not mean: one laptop-sleep outlier
+    of 50 minutes would wreck an average)."""
+    if not vals:
+        return {"n": 0, "median": None, "p95": None, "max": None}
+    v = sorted(vals)
+    pick = lambda q: v[min(len(v) - 1, int(round(q * (len(v) - 1))))]
+    return {"n": len(v), "median": round(pick(0.5), 1), "p95": round(pick(0.95), 1), "max": round(v[-1], 1)}
+
+
+@app.route('/api/metrics')
+def api_metrics():
+    """Numbers for the Stats page and the write-up. ?hours=N window (0 = all time)."""
+    from server.db import get_db
+    hours = request.args.get('hours', 24, type=float)
+    now = time.time()
+    since = now - hours * 3600 if hours > 0 else 0
+    db = get_db()
+
+    def series(name):
+        return [r[0] for r in db.execute("SELECT value FROM metrics WHERE name=? AND ts>?", (name, since))]
+
+    def count(name):
+        return db.execute("SELECT COUNT(*) FROM metrics WHERE name=? AND ts>?", (name, since)).fetchone()[0]
+
+    cams = []
+    for c in db.execute("SELECT * FROM cameras ORDER BY id").fetchall():
+        kinds = dict(db.execute("SELECT kind, COUNT(*) FROM frames WHERE cam_id=? AND ts>? GROUP BY kind",
+                                (c['id'], since)).fetchall())
+        cams.append({"id": c['id'], "name": c['name'], "online": bool(c['last_seen'] and now - c['last_seen'] < ONLINE_WINDOW_S),
+                     "rssi": c['rssi'], "captured": c['captured'] or 0, "sent": c['sent'] or 0,
+                     "frames": sum(kinds.values()), "kinds": kinds})
+    captured = sum(c['captured'] for c in cams)
+    sent = sum(c['sent'] for c in cams)
+
+    # Claude calls per hour (for the bar chart), oldest → newest
+    span_h = int(hours) if hours > 0 else max(1, int((now - (db.execute(
+        "SELECT MIN(ts) FROM metrics WHERE name='llm_calls'").fetchone()[0] or now)) // 3600) + 1)
+    span_h = min(span_h, 72)
+    start = now - span_h * 3600
+    per_hour = [0] * span_h
+    for (ts,) in db.execute("SELECT ts FROM metrics WHERE name='llm_calls' AND ts>?", (start,)):
+        per_hour[min(span_h - 1, int((ts - start) // 3600))] += 1
+
+    events = dict(db.execute("SELECT type, COUNT(*) FROM events WHERE ts>? GROUP BY type", (since,)).fetchall())
+    pushed = db.execute("SELECT COUNT(*) FROM events WHERE ts>? AND notified=1", (since,)).fetchone()[0]
+    out = {
+        "hours": hours, "server_ts": now,
+        "cameras": cams,
+        "on_camera": {"captured": captured, "sent": sent,
+                      "saved_pct": round(100 * (1 - sent / captured), 1) if captured else None},
+        "funnel": [   # server side, same window: how few frames reach the expensive steps
+            # "share" = % of the step above; only where the step really is a subset of it
+            {"stage": "Frames received", "n": sum(c['frames'] for c in cams)},
+            {"stage": "Still frames pixel-checked", "n": count('zone_diff_frac'), "share": True},
+            {"stage": "Sent to Claude", "n": count('llm_calls'), "share": True},
+            {"stage": "Events logged (all kinds)", "n": sum(events.values())},
+            {"stage": "Pushed to Telegram", "n": pushed, "share": True},
+        ],
+        "yolo_ms": _stats(series('yolo_ms')),
+        "llm_ms": _stats(series('llm_ms')),
+        "llm_input_tokens": _stats(series('llm_input_tokens')),
+        "llm_output_tokens": _stats(series('llm_output_tokens')),
+        "llm_failures": count('llm_failures'),
+        "llm_blocked": count('zone_occluded_llm'),
+        "alert_latency_ms": _stats(series('alert_latency_ms')),
+        "snap_latency_ms": _stats(series('snap_latency_ms')),
+        "pipeline_lag_ms": _stats(series('pipeline_lag_ms')),
+        "llm_per_hour": {"start": start, "counts": per_hour},
+        "events": events,
+    }
+    try:   # labeled accuracy trials (tools/trials.py), if any were run
+        rows = db.execute("SELECT * FROM trials ORDER BY ts").fetchall()
+        out["trials"] = [dict(r) for r in rows]
+    except Exception:
+        out["trials"] = []
+    db.close()
+    return jsonify(out)
 
 
 # Serve frame images
@@ -311,12 +407,21 @@ def latest_frame():
 def get_events():
     limit = request.args.get('limit', 50, type=int)
     event_type = request.args.get('type')
+    types = [t for t in request.args.get('types', '').split(',') if t]    # several types at once (History filters)
     item = request.args.get('item')
+    cam = request.args.get('cam', type=int)
+    before = request.args.get('before', type=float)      # paging: "load older"
     from server.db import get_db
     db = get_db()
     where, args = [], []
+    if cam:
+        where.append("(z.cam_id=? OR json_extract(e.details, '$.cam_id')=?)"); args.extend([cam, cam])
+    if before:
+        where.append("e.ts<?"); args.append(before)
     if event_type:
         where.append("e.type=?"); args.append(event_type)
+    if types:
+        where.append(f"e.type IN ({','.join('?' * len(types))})"); args.extend(types)
     if item:
         where.append("e.item LIKE ?"); args.append(f"%{item}%")
     rows = db.execute(
@@ -379,6 +484,9 @@ def api_live():
                             (z['id'],)).fetchone()
             z['items'] = json.loads(st['items']) if st else []
             z['calibrated'] = z.pop('calib_frame_id') is not None
+            z['seen_items'] = [r[0] for r in db.execute(
+                "SELECT item FROM events WHERE zone_id=? AND type='item_added' AND item IS NOT NULL "
+                "GROUP BY item ORDER BY MAX(ts) DESC LIMIT 20", (z['id'],)).fetchall()]
             z['calib_diff'], z['calib_stale'] = zones_mod.calib_status(z['id'])
             zones.append(z)
         frames_1m = db.execute(

@@ -5,11 +5,11 @@
 ONE ZONE PER CAMERA = THE WHOLE FRAME. The OV3660 images are low quality, so each camera sits right
 next to the surface it watches (desk, nightstand, door tray) and the whole frame is the area of
 interest. Each camera (and each patrol preset of cam 1) gets one full-frame zone, created
-automatically; the user only names it ("desk") and ticks its take-with items on the Setup page.
+automatically; the user only names it ("desk") and ticks its take-with items in its Edit panel on the Home page.
 The zone table/logic stays general, so drawn sub-zones would still work.
 
 CALIBRATION MODEL. Each zone has a calibrated BACKGROUND frame (zones.calib_frame_id): the surface
-with nothing on it, captured when the user hits Calibrate on the Setup page (or the first clean frame
+with nothing on it, captured when the user hits Calibrate in its Edit panel on the Home page (or the first clean frame
 after startup/recalibrate). The question we ask is "what is on this surface that is NOT part of the
 background?" -- any object, named or not, so a pen, a lighter or a mystery box all get flagged.
 
@@ -62,7 +62,7 @@ LLM_RETRY_S = float(os.getenv("ZONE_LLM_RETRY_S", 60))   # same picture after a 
 # The first frame after a change is often taken just as the hand leaves; and since the pixel gate only
 # re-asks the LLM when the picture changes, a single wrong answer would otherwise stick forever. 0 = off.
 CONFIRM_S = float(os.getenv("ZONE_CONFIRM_S", 10))
-# Picture differs this much from the calibration → probably the camera moved: Setup page says recalibrate.
+# Picture differs this much from the calibration → probably the camera moved: the Home page says recalibrate.
 STALE_CALIB_FRAC = float(os.getenv("ZONE_STALE_CALIB_FRAC", 0.4))   # moved cam: 0.54-0.92; a cup: ~0.15
 
 # zone id → (crop, ts) of the last LLM call that came back blocked/failed. With a frame every 5 s, a hand
@@ -203,7 +203,7 @@ def _note_calib_diff(z, frac):
 
 
 def calib_status(zone_id):
-    """For the Setup page: (latest diff vs calibration or None, looks stale?)."""
+    """For the Home page camera cards: (latest diff vs calibration or None, looks stale?)."""
     d = _calib_diff.get(zone_id)
     return d, d is not None and d >= STALE_CALIB_FRAC
 
@@ -244,7 +244,7 @@ def _calibrate(z, frame, crop, hints=()):
 def diff_fraction(a, b):
     """Fraction of pixels that changed between two crops of the same zone.
 
-    Grayscale → 64x64 → light blur (kills JPEG noise) → subtract each image's mean brightness
+    Grayscale → DIFF_SIZE (96x72) → light blur (kills JPEG noise) → subtract each image's mean brightness
     (so auto-exposure / a lamp turning on doesn't count as change) → |a-b| > PIXEL_DELTA.
     """
     def prep(im):
@@ -272,7 +272,7 @@ def get_zones_for_cam(cam_id, preset=0):
 
 
 def ensure_camera_zones():
-    """At startup: every camera has its full-frame zone (so the Setup page can name them)."""
+    """At startup: every camera has its full-frame zone (so the Home page can name them)."""
     db = get_db()
     cam_ids = [r["id"] for r in db.execute("SELECT id FROM cameras ORDER BY id").fetchall()]
     db.close()

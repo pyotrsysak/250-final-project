@@ -1,0 +1,28 @@
+<!-- Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team. -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Did I Forget It?{% endblock %}</title>
+    <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+    <header class="topbar">
+        <div class="brand">🔑 Did I <span>Forget</span> It?</div>
+        <nav class="tabs">
+            <a href="/" class="{{ 'on' if page == 'home' }}">Home</a>
+            <a href="/history" class="{{ 'on' if page == 'history' }}">History</a>
+            <a href="/stats" class="{{ 'on' if page == 'stats' }}">Stats</a>
+        </nav>
+        <div class="status">
+            <div class="where" id="stateWhere"></div>
+            <span class="chip-state" id="stateChip">…</span>
+            <button class="btn" id="awayBtn" onclick="toggleAway()">…</button>
+        </div>
+    </header>
+    <main>{% block content %}{% endblock %}</main>
+    <script src="/static/common.js"></script>
+    {% block scripts %}{% endblock %}
+</body>
+</html>
