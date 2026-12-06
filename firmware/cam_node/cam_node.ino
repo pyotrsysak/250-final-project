@@ -4,15 +4,22 @@
 //
 // M4: on-device change detection + MQTT.
 //   * Capture VGA JPEG ~6-7 fps. Decode each to an 80x60 grayscale thumbnail (JPEG 1/8 scale decode),
-//     3x3 box blur, compare to the previous thumbnail: fraction of (unmasked) pixels with |diff| > PIXEL_DELTA.
+//     3x3 box blur. Change = fraction of (unmasked) pixels with |diff| > PIXEL_DELTA, measured two ways:
+//       vs the PREVIOUS thumbnail   -> "is something moving right now?"
+//       vs the REFERENCE thumbnail  -> "is the scene different from the last settled frame?"
+//     The reference catches slow, smooth changes (a hand sliding an item out) that never differ much
+//     between two neighbouring frames. Found live: a lighter removed slowly produced no frame at all.
 //   * State machine IDLE -> MOTION -> SETTLING -> IDLE:
-//       IDLE->MOTION     : send one "start" frame
-//       during MOTION    : send "during" frames at most 1 fps (server sees people)
-//       quiet SETTLE_MS  : send one "settled" frame -> IDLE   (server diffs zones on these)
+//       IDLE->MOTION     : big change vs previous OR vs reference -> send one "start" frame
+//       during MOTION    : send "during" frames at most 2 fps (server sees people)
+//       quiet SETTLE_MS  : send one "settled" frame -> IDLE, it becomes the new reference
+//       IDLE, no change  : send a "settled" frame every PERIODIC_MS anyway (safety net: the server always
+//                          has a picture <= 5 s old, and its own diff vs the clean baseline catches misses)
 //   * Only these frames go over HTTP. X-Captured vs X-Sent counters = bandwidth saved.
 //   * MQTT: status every 10 s on home/cam/{id}/status (retained, LWT = offline),
 //           commands on home/cam/{id}/cmd: {"snap":true} {"recalibrate":true} {"threshold":0.07}
-//           {"pixel_delta":25} {"settle_ms":2000} {"mask":[[x,y,w,h],...]} (normalized 0-1) {"reboot":true}
+//           {"pixel_delta":25} {"settle_ms":2000} {"periodic_ms":5000} (0 = off)
+//           {"mask":[[x,y,w,h],...]} (normalized 0-1) {"reboot":true}
 //     Tunables + mask persist in NVS (Preferences), so live tuning survives reboots.
 //
 // Protocol (CLAUDE.md §5): POST http://<server>:<port>/api/frame, raw JPEG body,
@@ -47,7 +54,10 @@
 #define SETTLE_MS 2000            // quiet this long -> "settled"
 #endif
 #ifndef DURING_MIN_MS
-#define DURING_MIN_MS 1000        // at most 1 "during" frame per second
+#define DURING_MIN_MS 500         // at most 2 "during" frames per second
+#endif
+#ifndef PERIODIC_MS
+#define PERIODIC_MS 5000          // IDLE: send a "settled" frame this often even with no change (0 = off)
 #endif
 #ifndef MIN_SEND_GAP_MS
 #define MIN_SEND_GAP_MS 500       // global rate limit for start/during frames
@@ -65,6 +75,7 @@
 static const int SW = 80, SH = 60, SN = SW * SH;
 static uint8_t rgbBuf[SN * 2];
 static uint8_t grayRaw[SN], grayCur[SN], grayPrev[SN];
+static uint8_t grayRef[SN];        // the scene at the last settled frame (reference for slow changes)
 static uint8_t maskBits[SN];       // 1 = ignore this pixel
 static bool havePrev = false;
 static int byteOrder = -1;         // RGB565 byte order from decoder: -1 unknown, 0 = high byte first, 1 = low first
@@ -74,13 +85,14 @@ Preferences prefs;
 int pixelDelta = PIXEL_DELTA;
 float changeFrac = CHANGE_FRAC;
 uint32_t settleMs = SETTLE_MS;
+uint32_t periodicMs = PERIODIC_MS;
 
 // ---- state machine ----
 enum State { IDLE, MOTION, SETTLING };
 const char *STATE_NAMES[] = {"IDLE", "MOTION", "SETTLING"};
 State state = IDLE;
-uint32_t lastChangeMs = 0, lastDuringMs = 0, lastSendMs = 0;
-float lastFrac = 0;
+uint32_t lastChangeMs = 0, lastDuringMs = 0, lastSendMs = 0, lastPeriodicMs = 0;
+float lastFrac = 0, lastFracRef = 0;
 
 // ---- counters / network ----
 IPAddress serverIp;
@@ -187,12 +199,13 @@ bool makeThumb(camera_fb_t *fb, uint8_t *out) {
   return true;
 }
 
-float changedFraction() {
+// Fraction of unmasked thumbnail pixels that differ by more than pixelDelta between a and b.
+float changedFraction(const uint8_t *a, const uint8_t *b) {
   int changed = 0, total = 0;
   for (int i = 0; i < SN; i++) {
     if (maskBits[i]) continue;
     total++;
-    if (abs((int)grayCur[i] - (int)grayPrev[i]) > pixelDelta) changed++;
+    if (abs((int)a[i] - (int)b[i]) > pixelDelta) changed++;
   }
   return total ? (float)changed / total : 0.0f;
 }
@@ -219,10 +232,12 @@ void loadSettings() {
   pixelDelta = prefs.getInt("pd", PIXEL_DELTA);
   changeFrac = prefs.getFloat("cf", CHANGE_FRAC);
   settleMs = prefs.getUInt("st", SETTLE_MS);
+  periodicMs = prefs.getUInt("pm", PERIODIC_MS);
   String m = prefs.getString("mask", "[]");
   JsonDocument doc;
   if (!deserializeJson(doc, m)) applyMask(doc.as<JsonArrayConst>());
-  LOGF("Settings: pixel_delta=%d threshold=%.3f settle_ms=%lu", pixelDelta, changeFrac, settleMs);
+  LOGF("Settings: pixel_delta=%d threshold=%.3f settle_ms=%lu periodic_ms=%lu", pixelDelta, changeFrac,
+       settleMs, periodicMs);
 }
 
 // ================================================================ network
@@ -303,9 +318,11 @@ void publishStatus() {
   d["psram"] = ESP.getFreePsram();
   d["state"] = STATE_NAMES[state];
   d["frac"] = lastFrac;
+  d["frac_ref"] = lastFracRef;
   d["threshold"] = changeFrac;
   d["pixel_delta"] = pixelDelta;
   d["settle_ms"] = settleMs;
+  d["periodic_ms"] = periodicMs;
   char buf[512];
   size_t n = serializeJson(d, buf, sizeof(buf));
   mqtt.publish(topicStatus.c_str(), (const uint8_t *)buf, n, true);   // retained: dashboard sees last status at once
@@ -333,6 +350,10 @@ void onMqtt(char *topic, byte *payload, unsigned int len) {
   if (doc["settle_ms"].is<int>()) {
     settleMs = doc["settle_ms"].as<uint32_t>();
     prefs.putUInt("st", settleMs);
+  }
+  if (doc["periodic_ms"].is<int>()) {
+    periodicMs = doc["periodic_ms"].as<uint32_t>();
+    prefs.putUInt("pm", periodicMs);
   }
   if (doc["mask"].is<JsonArray>()) {
     applyMask(doc["mask"].as<JsonArrayConst>());
@@ -430,9 +451,11 @@ void loop() {
     postFrame(fb, "settled");
   }
 
-  if (!havePrev) {
+  if (!havePrev) {               // boot or recalibrate: this scene is the reference
     memcpy(grayPrev, grayCur, SN);
+    memcpy(grayRef, grayCur, SN);
     havePrev = true;
+    lastPeriodicMs = millis();
     if (!bootFrameSent) {       // first frame after boot = initial baseline for the server
       bootFrameSent = postFrame(fb, "settled") == 200;
     }
@@ -440,19 +463,26 @@ void loop() {
     return;
   }
 
-  float frac = changedFraction();
+  float frac = changedFraction(grayCur, grayPrev);     // vs previous frame: moving right now?
+  float fracRef = changedFraction(grayCur, grayRef);   // vs last settled scene: changed at all?
   lastFrac = frac;
+  lastFracRef = fracRef;
   memcpy(grayPrev, grayCur, SN);
   bool moving = frac > changeFrac;
   uint32_t now = millis();
 
   switch (state) {
     case IDLE:
-      if (moving) {
+      if (moving || fracRef > changeFrac) {
         state = MOTION;
         lastChangeMs = lastDuringMs = now;
-        LOGF("IDLE -> MOTION  frac=%.3f (thumb %lu us)", frac, thumbUs);
+        LOGF("IDLE -> MOTION  frac=%.3f ref=%.3f (thumb %lu us)", frac, fracRef, thumbUs);
         if (now - lastSendMs >= MIN_SEND_GAP_MS) postFrame(fb, "start");
+      } else if (periodicMs > 0 && now - lastSendMs >= periodicMs && now - lastPeriodicMs >= periodicMs) {
+        lastPeriodicMs = now;   // own timer, so a failed POST doesn't retry on every frame
+        LOGF("IDLE periodic frame  ref=%.3f", fracRef);
+        postFrame(fb, "settled");
+        memcpy(grayRef, grayCur, SN);   // scene unchanged: follow slow lighting drift
       }
       break;
     case MOTION:
@@ -472,6 +502,7 @@ void loop() {
           state = IDLE;
           LOGF("SETTLING -> IDLE (settled)");
           postFrame(fb, "settled");   // always sent: this is the frame the server diffs zones on
+          memcpy(grayRef, grayCur, SN);   // the settled scene is the new reference
         }
       }
       break;

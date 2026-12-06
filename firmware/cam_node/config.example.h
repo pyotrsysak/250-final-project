@@ -22,5 +22,6 @@
 // #define PIXEL_DELTA 25               // per-pixel |diff| 0-255 counted as changed
 // #define CHANGE_FRAC 0.07f            // fraction of changed pixels = motion
 // #define SETTLE_MS 2000               // quiet this long -> "settled" frame
+// #define PERIODIC_MS 5000             // idle: send a frame this often anyway (0 = off)
 
 #define PATROL 0                        // 1 only on cam 1 (M7)
