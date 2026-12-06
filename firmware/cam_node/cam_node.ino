@@ -1,29 +1,99 @@
 // Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 //
 // cam_node — "Did I Forget It?" camera node (ESP32-S3-CAM, OV3660)
-// M1: camera init + Wi-Fi + mDNS server lookup + POST a JPEG every POST_INTERVAL_MS.
+//
+// M4: on-device change detection + MQTT.
+//   * Capture VGA JPEG ~6-7 fps. Decode each to an 80x60 grayscale thumbnail (JPEG 1/8 scale decode),
+//     3x3 box blur, compare to the previous thumbnail: fraction of (unmasked) pixels with |diff| > PIXEL_DELTA.
+//   * State machine IDLE -> MOTION -> SETTLING -> IDLE:
+//       IDLE->MOTION     : send one "start" frame
+//       during MOTION    : send "during" frames at most 1 fps (server sees people)
+//       quiet SETTLE_MS  : send one "settled" frame -> IDLE   (server diffs zones on these)
+//   * Only these frames go over HTTP. X-Captured vs X-Sent counters = bandwidth saved.
+//   * MQTT: status every 10 s on home/cam/{id}/status (retained, LWT = offline),
+//           commands on home/cam/{id}/cmd: {"snap":true} {"recalibrate":true} {"threshold":0.07}
+//           {"pixel_delta":25} {"settle_ms":2000} {"mask":[[x,y,w,h],...]} (normalized 0-1) {"reboot":true}
+//     Tunables + mask persist in NVS (Preferences), so live tuning survives reboots.
+//
 // Protocol (CLAUDE.md §5): POST http://<server>:<port>/api/frame, raw JPEG body,
 //   headers X-Cam-Id, X-Kind, X-Seq, X-Captured, X-Sent (X-Preset only for patrol).
 //
 // Arduino board settings: "ESP32S3 Dev Module", PSRAM: "OPI PSRAM", Flash Size: 16MB,
-//   USB CDC On Boot: Enabled, Partition: "16M Flash (3MB APP/9.9MB FATFS)" or any with >=3MB app.
+//   USB CDC On Boot: Enabled, Partition: "16M Flash (3MB APP/9.9MB FATFS)".
+// Libraries: PubSubClient (Nick O'Leary), ArduinoJson 7 (Benoit Blanchon). ESP32 core 3.3.x.
 
 #include "esp_camera.h"
+#include "img_converters.h"
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
 #include "config.h"
 #include "camera_pins.h"
 
-String serverUrl;           // http://a.b.c.d:port/api/frame
-uint32_t seqNo = 0;         // X-Seq
-uint32_t capturedCount = 0; // X-Captured: frames grabbed from sensor
-uint32_t sentCount = 0;     // X-Sent: frames successfully POSTed
-uint8_t postFailStreak = 0;
+// ---- defaults (override any of these in config.h) ----
+#ifndef MQTT_PORT
+#define MQTT_PORT 1883
+#endif
+#ifndef PIXEL_DELTA
+#define PIXEL_DELTA 25            // per-pixel |diff| (0-255) that counts as "changed"
+#endif
+#ifndef CHANGE_FRAC
+#define CHANGE_FRAC 0.07f         // fraction of changed pixels that counts as motion
+#endif
+#ifndef SETTLE_MS
+#define SETTLE_MS 2000            // quiet this long -> "settled"
+#endif
+#ifndef DURING_MIN_MS
+#define DURING_MIN_MS 1000        // at most 1 "during" frame per second
+#endif
+#ifndef MIN_SEND_GAP_MS
+#define MIN_SEND_GAP_MS 500       // global rate limit for start/during frames
+#endif
+#ifndef CAPTURE_PERIOD_MS
+#define CAPTURE_PERIOD_MS 150     // ~6-7 fps capture + compare
+#endif
+#ifndef STATUS_PERIOD_MS
+#define STATUS_PERIOD_MS 10000
+#endif
 
 #define LOGF(fmt, ...) Serial.printf("[%8lu] " fmt "\n", millis(), ##__VA_ARGS__)
 
-// ---------------------------------------------------------------- camera
+// ---- thumbnail for change detection: VGA (640x480) decoded at 1/8 = 80x60 ----
+static const int SW = 80, SH = 60, SN = SW * SH;
+static uint8_t rgbBuf[SN * 2];
+static uint8_t grayRaw[SN], grayCur[SN], grayPrev[SN];
+static uint8_t maskBits[SN];       // 1 = ignore this pixel
+static bool havePrev = false;
+static int byteOrder = -1;         // RGB565 byte order from decoder: -1 unknown, 0 = high byte first, 1 = low first
+
+// ---- runtime tunables (persisted in NVS) ----
+Preferences prefs;
+int pixelDelta = PIXEL_DELTA;
+float changeFrac = CHANGE_FRAC;
+uint32_t settleMs = SETTLE_MS;
+
+// ---- state machine ----
+enum State { IDLE, MOTION, SETTLING };
+const char *STATE_NAMES[] = {"IDLE", "MOTION", "SETTLING"};
+State state = IDLE;
+uint32_t lastChangeMs = 0, lastDuringMs = 0, lastSendMs = 0;
+float lastFrac = 0;
+
+// ---- counters / network ----
+IPAddress serverIp;
+String serverUrl;
+uint32_t seqNo = 0, capturedCount = 0, sentCount = 0;
+uint8_t postFailStreak = 0;
+WiFiClient netClient;
+PubSubClient mqtt(netClient);
+String topicCmd, topicStatus;
+volatile bool snapRequested = false, recalRequested = false, rebootRequested = false;
+bool bootFrameSent = false;
+
+// ================================================================ camera
 bool initCamera() {
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_0;
@@ -40,33 +110,29 @@ bool initCamera() {
   c.pin_reset = RESET_GPIO_NUM;
   c.xclk_freq_hz = 20000000;
   c.pixel_format = PIXFORMAT_JPEG;
-  c.frame_size = FRAMESIZE_VGA;          // 640x480: enough for YOLO + zone crops, small enough to POST fast
-  c.jpeg_quality = 12;                   // 0-63, lower = better
+  c.frame_size = FRAMESIZE_VGA;          // must stay VGA: thumbnail math assumes 640x480 / 8 = 80x60
+  c.jpeg_quality = 12;
   c.fb_count = 2;
   c.fb_location = CAMERA_FB_IN_PSRAM;
-  c.grab_mode = CAMERA_GRAB_LATEST;      // always get the freshest frame, not a stale buffered one
+  c.grab_mode = CAMERA_GRAB_LATEST;
 
   if (!psramFound()) {
-    LOGF("!! PSRAM not found. Tools > PSRAM must be 'OPI PSRAM'. Falling back to DRAM, 1 buffer.");
-    c.fb_location = CAMERA_FB_IN_DRAM;
-    c.fb_count = 1;
-    c.frame_size = FRAMESIZE_QVGA;
+    LOGF("!! PSRAM not found. Tools > PSRAM must be 'OPI PSRAM'.");
+    return false;
   }
-
   esp_err_t err = esp_camera_init(&c);
   if (err != ESP_OK) {
-    LOGF("!! Camera init failed: 0x%x  (wrong pin map? -> get the pinout from the product listing)", err);
+    LOGF("!! Camera init failed: 0x%x", err);
     return false;
   }
   sensor_t *s = esp_camera_sensor_get();
   LOGF("Camera OK. Sensor PID=0x%x", s->id.PID);
-  if (s->id.PID == OV3660_PID) {   // OV3660 ships flipped + oversaturated (same fix as CameraWebServer)
+  if (s->id.PID == OV3660_PID) {   // OV3660 ships flipped + oversaturated
     s->set_vflip(s, 1);
     s->set_brightness(s, 1);
     s->set_saturation(s, -2);
   }
-  // Discard a few frames so auto-exposure / white balance settle
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < 5; i++) {    // let auto-exposure settle
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb) esp_camera_fb_return(fb);
     delay(100);
@@ -74,11 +140,96 @@ bool initCamera() {
   return true;
 }
 
-// ---------------------------------------------------------------- network
+// ================================================================ change detection
+static inline uint8_t lum565(uint16_t c) {
+  int r = (c >> 11) & 0x1f, g = (c >> 5) & 0x3f, b = c & 0x1f;
+  return (uint8_t)((r * 8 * 77 + g * 4 * 150 + b * 8 * 29) >> 8);   // ITU-R 601 luma, 0-255
+}
+static inline uint16_t px565(int i, int order) {
+  return order == 0 ? (uint16_t)((rgbBuf[2 * i] << 8) | rgbBuf[2 * i + 1])
+                    : (uint16_t)((rgbBuf[2 * i + 1] << 8) | rgbBuf[2 * i]);
+}
+
+// JPEG -> 80x60 RGB565 (decoder does the 1/8 downscale for free) -> gray -> 3x3 box blur.
+bool makeThumb(camera_fb_t *fb, uint8_t *out) {
+  if (!jpg2rgb565_bounded(fb->buf, fb->len, rgbBuf, sizeof(rgbBuf), JPG_SCALE_8X)) return false;
+
+  if (byteOrder < 0) {
+    // Auto-detect RGB565 byte order once: the correct order gives a much smoother image
+    // (wrong order scrambles the green bits -> huge neighbour-to-neighbour jumps).
+    uint32_t rough[2] = {0, 0};
+    for (int o = 0; o < 2; o++) {
+      for (int i = 1; i < SN; i++)
+        if (i % SW) rough[o] += abs((int)lum565(px565(i, o)) - (int)lum565(px565(i - 1, o)));
+    }
+    byteOrder = rough[0] <= rough[1] ? 0 : 1;
+    LOGF("RGB565 byte order: %s (roughness %lu vs %lu)", byteOrder == 0 ? "hi-first" : "lo-first",
+         rough[0], rough[1]);
+  }
+
+  for (int i = 0; i < SN; i++) grayRaw[i] = lum565(px565(i, byteOrder));
+  for (int y = 0; y < SH; y++) {
+    for (int x = 0; x < SW; x++) {
+      int sum = 0, n = 0;
+      for (int dy = -1; dy <= 1; dy++) {
+        int yy = y + dy;
+        if (yy < 0 || yy >= SH) continue;
+        for (int dx = -1; dx <= 1; dx++) {
+          int xx = x + dx;
+          if (xx < 0 || xx >= SW) continue;
+          sum += grayRaw[yy * SW + xx];
+          n++;
+        }
+      }
+      out[y * SW + x] = sum / n;
+    }
+  }
+  return true;
+}
+
+float changedFraction() {
+  int changed = 0, total = 0;
+  for (int i = 0; i < SN; i++) {
+    if (maskBits[i]) continue;
+    total++;
+    if (abs((int)grayCur[i] - (int)grayPrev[i]) > pixelDelta) changed++;
+  }
+  return total ? (float)changed / total : 0.0f;
+}
+
+// mask JSON: [[x,y,w,h],...] normalized 0-1. Empty array clears.
+void applyMask(JsonArrayConst rects) {
+  memset(maskBits, 0, sizeof(maskBits));
+  int n = 0;
+  for (JsonArrayConst r : rects) {
+    if (r.size() != 4) continue;
+    int x0 = (int)(r[0].as<float>() * SW), y0 = (int)(r[1].as<float>() * SH);
+    int x1 = (int)((r[0].as<float>() + r[2].as<float>()) * SW), y1 = (int)((r[1].as<float>() + r[3].as<float>()) * SH);
+    for (int y = max(0, y0); y < min(SH, y1); y++)
+      for (int x = max(0, x0); x < min(SW, x1); x++) maskBits[y * SW + x] = 1;
+    n++;
+  }
+  int masked = 0;
+  for (int i = 0; i < SN; i++) masked += maskBits[i];
+  LOGF("Mask: %d rects, %d/%d pixels ignored", n, masked, SN);
+}
+
+void loadSettings() {
+  prefs.begin("cam", false);
+  pixelDelta = prefs.getInt("pd", PIXEL_DELTA);
+  changeFrac = prefs.getFloat("cf", CHANGE_FRAC);
+  settleMs = prefs.getUInt("st", SETTLE_MS);
+  String m = prefs.getString("mask", "[]");
+  JsonDocument doc;
+  if (!deserializeJson(doc, m)) applyMask(doc.as<JsonArrayConst>());
+  LOGF("Settings: pixel_delta=%d threshold=%.3f settle_ms=%lu", pixelDelta, changeFrac, settleMs);
+}
+
+// ================================================================ network
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(("cam" + String(CAM_ID)).c_str());
-  WiFi.setSleep(false);   // modem sleep adds 100s of ms latency to uploads
+  WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   LOGF("Wi-Fi: connecting to '%s'...", WIFI_SSID);
   uint32_t t0 = millis();
@@ -96,20 +247,21 @@ void connectWiFi() {
 
 void resolveServer() {
   IPAddress ip;
-  if (MDNS.begin(("cam" + String(CAM_ID)).c_str())) {
-    ip = MDNS.queryHost(SERVER_MDNS_NAME, 3000);
-  }
+  static bool mdnsStarted = false;
+  if (!mdnsStarted) mdnsStarted = MDNS.begin(("cam" + String(CAM_ID)).c_str());
+  if (mdnsStarted) ip = MDNS.queryHost(SERVER_MDNS_NAME, 3000);
   if (ip == IPAddress(0, 0, 0, 0)) {
     LOGF("mDNS lookup of %s.local failed -> fallback IP %s", SERVER_MDNS_NAME, SERVER_IP_FALLBACK);
     ip.fromString(SERVER_IP_FALLBACK);
   } else {
     LOGF("mDNS: %s.local = %s", SERVER_MDNS_NAME, ip.toString().c_str());
   }
+  serverIp = ip;
   serverUrl = "http://" + ip.toString() + ":" + String(SERVER_PORT) + "/api/frame";
-  LOGF("Server URL: %s", serverUrl.c_str());
+  mqtt.setServer(serverIp, MQTT_PORT);   // Mosquitto runs on the same laptop as Flask
+  LOGF("Server URL: %s  MQTT: %s:%d", serverUrl.c_str(), ip.toString().c_str(), MQTT_PORT);
 }
 
-// Returns HTTP status code (or negative HTTPClient error)
 int postFrame(camera_fb_t *fb, const char *kind) {
   HTTPClient http;
   http.begin(serverUrl);
@@ -126,7 +278,9 @@ int postFrame(camera_fb_t *fb, const char *kind) {
   if (code == 200) {
     sentCount++;
     postFailStreak = 0;
-    LOGF("POST %-8s seq=%lu %u B in %lu ms -> 200", kind, seqNo, fb->len, dt);
+    lastSendMs = millis();
+    LOGF("POST %-8s seq=%lu %u B in %lu ms -> 200  (sent %lu / captured %lu)", kind, seqNo, fb->len, dt,
+         sentCount, capturedCount);
   } else {
     postFailStreak++;
     LOGF("!! POST %s failed: %d (%s) after %lu ms", kind, code, http.errorToString(code).c_str(), dt);
@@ -135,42 +289,192 @@ int postFrame(camera_fb_t *fb, const char *kind) {
   return code;
 }
 
-// ---------------------------------------------------------------- main
+// ================================================================ MQTT
+void publishStatus() {
+  if (!mqtt.connected()) return;
+  JsonDocument d;
+  d["online"] = true;
+  d["uptime"] = millis() / 1000;
+  d["rssi"] = WiFi.RSSI();
+  d["ip"] = WiFi.localIP().toString();
+  d["captured"] = capturedCount;
+  d["sent"] = sentCount;
+  d["heap"] = ESP.getFreeHeap();
+  d["psram"] = ESP.getFreePsram();
+  d["state"] = STATE_NAMES[state];
+  d["frac"] = lastFrac;
+  d["threshold"] = changeFrac;
+  d["pixel_delta"] = pixelDelta;
+  d["settle_ms"] = settleMs;
+  char buf[512];
+  size_t n = serializeJson(d, buf, sizeof(buf));
+  mqtt.publish(topicStatus.c_str(), (const uint8_t *)buf, n, true);   // retained: dashboard sees last status at once
+}
+
+void onMqtt(char *topic, byte *payload, unsigned int len) {
+  LOGF("MQTT cmd: %.*s", len, (const char *)payload);
+  JsonDocument doc;
+  if (deserializeJson(doc, payload, len)) {
+    LOGF("!! bad JSON in cmd");
+    return;
+  }
+  // Heavy work (HTTP POST) happens in loop(), not inside this callback.
+  if (doc["snap"] | false) snapRequested = true;
+  if (doc["recalibrate"] | false) recalRequested = true;
+  if (doc["reboot"] | false) rebootRequested = true;
+  if (doc["threshold"].is<float>()) {
+    changeFrac = doc["threshold"].as<float>();
+    prefs.putFloat("cf", changeFrac);
+  }
+  if (doc["pixel_delta"].is<int>()) {
+    pixelDelta = doc["pixel_delta"].as<int>();
+    prefs.putInt("pd", pixelDelta);
+  }
+  if (doc["settle_ms"].is<int>()) {
+    settleMs = doc["settle_ms"].as<uint32_t>();
+    prefs.putUInt("st", settleMs);
+  }
+  if (doc["mask"].is<JsonArray>()) {
+    applyMask(doc["mask"].as<JsonArrayConst>());
+    String s;
+    serializeJson(doc["mask"], s);
+    prefs.putString("mask", s);
+  }
+  publishStatus();   // immediate ack with new settings
+}
+
+void mqttEnsure() {
+  static uint32_t lastTry = 0;
+  if (mqtt.connected() || millis() - lastTry < 5000) return;
+  lastTry = millis();
+  String id = "cam" + String(CAM_ID);
+  // Last Will: broker publishes "offline" for us if we drop off the network
+  if (mqtt.connect(id.c_str(), nullptr, nullptr, topicStatus.c_str(), 0, true, "{\"online\":false}")) {
+    mqtt.subscribe(topicCmd.c_str());
+    LOGF("MQTT connected, subscribed %s", topicCmd.c_str());
+    publishStatus();
+  } else {
+    LOGF("!! MQTT connect failed rc=%d (is Mosquitto running with server/mosquitto.conf?)", mqtt.state());
+  }
+}
+
+// ================================================================ main
 void setup() {
   Serial.begin(115200);
-  delay(1500);  // give USB CDC time to enumerate so we see the boot logs
-  LOGF("=== cam_node CAM_ID=%d boot ===  PSRAM=%u bytes", CAM_ID, ESP.getPsramSize());
+  delay(1500);
+  LOGF("=== cam_node CAM_ID=%d boot (M4 change detection) ===  PSRAM=%u bytes", CAM_ID, ESP.getPsramSize());
   if (!initCamera()) {
     delay(5000);
     ESP.restart();
   }
+  loadSettings();
+  topicCmd = "home/cam/" + String(CAM_ID) + "/cmd";
+  topicStatus = "home/cam/" + String(CAM_ID) + "/status";
+  mqtt.setBufferSize(1024);
+  mqtt.setCallback(onMqtt);
   connectWiFi();
   resolveServer();
 }
 
 void loop() {
-  static uint32_t lastPost = 0;
+  static uint32_t lastCapture = 0, lastStatus = 0;
 
   if (WiFi.status() != WL_CONNECTED) {
     LOGF("Wi-Fi lost, reconnecting");
     connectWiFi();
   }
-  if (postFailStreak >= 5) {   // server moved / laptop changed IP -> look it up again
+  if (postFailStreak >= 5) {
     LOGF("5 POST failures in a row, re-resolving server");
     resolveServer();
     postFailStreak = 0;
   }
-
-  if (millis() - lastPost >= POST_INTERVAL_MS) {
-    lastPost = millis();
-    camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) {
-      LOGF("!! fb_get failed");
-      return;
-    }
-    capturedCount++;
-    postFrame(fb, "snap");
-    esp_camera_fb_return(fb);
+  mqttEnsure();
+  mqtt.loop();
+  if (rebootRequested) ESP.restart();
+  if (millis() - lastStatus >= STATUS_PERIOD_MS) {
+    lastStatus = millis();
+    publishStatus();
   }
-  delay(10);
+
+  if (millis() - lastCapture < CAPTURE_PERIOD_MS) {
+    delay(5);
+    return;
+  }
+  lastCapture = millis();
+
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) {
+    LOGF("!! fb_get failed");
+    return;
+  }
+  capturedCount++;
+
+  if (snapRequested) {          // on-demand photo (Telegram /snap, dashboard)
+    snapRequested = false;
+    postFrame(fb, "snap");
+  }
+
+  uint32_t t0 = micros();
+  if (!makeThumb(fb, grayCur)) {
+    LOGF("!! thumbnail decode failed");
+    esp_camera_fb_return(fb);
+    return;
+  }
+  uint32_t thumbUs = micros() - t0;
+
+  if (recalRequested) {         // new reference: forget previous thumb, give server a fresh baseline frame
+    recalRequested = false;
+    havePrev = false;
+    state = IDLE;
+    LOGF("Recalibrate");
+    postFrame(fb, "settled");
+  }
+
+  if (!havePrev) {
+    memcpy(grayPrev, grayCur, SN);
+    havePrev = true;
+    if (!bootFrameSent) {       // first frame after boot = initial baseline for the server
+      bootFrameSent = postFrame(fb, "settled") == 200;
+    }
+    esp_camera_fb_return(fb);
+    return;
+  }
+
+  float frac = changedFraction();
+  lastFrac = frac;
+  memcpy(grayPrev, grayCur, SN);
+  bool moving = frac > changeFrac;
+  uint32_t now = millis();
+
+  switch (state) {
+    case IDLE:
+      if (moving) {
+        state = MOTION;
+        lastChangeMs = lastDuringMs = now;
+        LOGF("IDLE -> MOTION  frac=%.3f (thumb %lu us)", frac, thumbUs);
+        if (now - lastSendMs >= MIN_SEND_GAP_MS) postFrame(fb, "start");
+      }
+      break;
+    case MOTION:
+    case SETTLING:
+      if (moving) {
+        if (state == SETTLING) LOGF("SETTLING -> MOTION  frac=%.3f", frac);
+        state = MOTION;
+        lastChangeMs = now;
+        if (now - lastDuringMs >= DURING_MIN_MS && now - lastSendMs >= MIN_SEND_GAP_MS) {
+          lastDuringMs = now;
+          postFrame(fb, "during");
+        }
+      } else {
+        if (state == MOTION) LOGF("MOTION -> SETTLING  frac=%.3f", frac);
+        state = SETTLING;
+        if (now - lastChangeMs >= settleMs) {
+          state = IDLE;
+          LOGF("SETTLING -> IDLE (settled)");
+          postFrame(fb, "settled");   // always sent: this is the frame the server diffs zones on
+        }
+      }
+      break;
+  }
+  esp_camera_fb_return(fb);
 }

@@ -4,6 +4,7 @@
 M0 stub: saves frames to disk + SQLite, shows latest frame per camera. YOLO (M2), zones (M5),
 rules (M6) hook in at `on_frame()`.
 """
+import json
 import logging
 import os
 import time
@@ -15,6 +16,7 @@ load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 from flask import Flask, abort, jsonify, render_template, request, send_file  # noqa: E402
 
 import db  # noqa: E402
+import mqtt_bridge  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
@@ -79,12 +81,24 @@ def on_frame(frame_id, cam_id, preset, kind, path):
     pass
 
 
+@app.post("/api/cam/<int:cam_id>/cmd")
+def api_cam_cmd(cam_id):
+    """Dashboard control -> MQTT, e.g. {"snap":true}, {"recalibrate":true}, {"threshold":0.05}."""
+    payload = request.get_json(force=True, silent=True)
+    if not isinstance(payload, dict):
+        abort(400, "JSON object body required")
+    mqtt_bridge.send_cmd(cam_id, payload)
+    return jsonify(ok=True)
+
+
 @app.get("/api/cameras")
 def api_cameras():
     cams = db.query("SELECT * FROM cameras ORDER BY id")
     now = time.time()
     for c in cams:
-        c["online"] = c["last_seen"] is not None and now - c["last_seen"] < 30
+        c["status"] = json.loads(c.pop("status_json") or "{}")
+        c["online"] = (c["last_seen"] is not None and now - c["last_seen"] < 30
+                       and c["status"].get("online") is not False)
         latest = db.query("SELECT id, ts, kind FROM frames WHERE cam_id=? ORDER BY id DESC LIMIT 1", (c["id"],))
         c["latest_frame"] = latest[0] if latest else None
     return jsonify(cams)
@@ -115,6 +129,7 @@ def index():
 
 if __name__ == "__main__":
     db.init()
+    mqtt_bridge.start()
     port = int(os.getenv("SERVER_PORT", "8000"))
     log.info("server on 0.0.0.0:%d  (data: %s)", port, db.DATA_DIR)
     # threaded=True so slow processing on one cam doesn't block the others

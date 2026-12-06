@@ -15,7 +15,12 @@
 #define SERVER_IP_FALLBACK "172.20.10.2"
 #define SERVER_PORT 8000                // NOT 5000 (macOS AirPlay uses it)
 
-// M1: periodic upload interval
-#define POST_INTERVAL_MS 2000
+#define MQTT_PORT 1883                  // Mosquitto on the same laptop as the server
+
+// Change detection (defaults live in cam_node.ino; uncomment to override at compile time).
+// These can also be changed live over MQTT: home/cam/{id}/cmd {"threshold":0.05}
+// #define PIXEL_DELTA 25               // per-pixel |diff| 0-255 counted as changed
+// #define CHANGE_FRAC 0.07f            // fraction of changed pixels = motion
+// #define SETTLE_MS 2000               // quiet this long -> "settled" frame
 
 #define PATROL 0                        // 1 only on cam 1 (M7)

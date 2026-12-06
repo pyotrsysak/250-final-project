@@ -39,3 +39,24 @@ non-JPEG body correctly rejected with 400.
   (vflip fix for OV3660 is right).
 - Windows treats home Wi-Fi as a *Public* network → inbound port 8000 needed a firewall allow.
 - Tooling note: `arduino-cli monitor` printed nothing when piped; reading COM7 with pyserial (DTR/RTS low) works.
+
+## 2026-12-05 (Sat) ~16:10 — M4: on-device change detection + MQTT (cam 2)
+
+**Did**
+- Firmware: each VGA JPEG is decoded at 1/8 scale (`jpg2rgb565_bounded`, JPG_SCALE_8X) → 80×60 gray → 3×3 box blur →
+  fraction of unmasked pixels with |Δ| > `pixel_delta` vs the previous thumbnail. State machine IDLE→MOTION→SETTLING→IDLE
+  sends `start`, `during` (≤1 fps), `settled` (after 2 s quiet). First frame after boot / recalibrate is sent as `settled`
+  so the server always has a baseline.
+- MQTT (PubSubClient): retained status every 10 s with Last Will `{"online":false}`; commands `snap`, `recalibrate`,
+  `threshold`, `pixel_delta`, `settle_ms`, `mask`, `reboot`. Tunables + mask persist in NVS.
+- Server: `mqtt_bridge.py` (status → `cameras` table + `camN_sent_ratio` metric; `send_cmd`, `publish_event`,
+  `wait_for_frame` for the bot's `/snap`), `POST /api/cam/<id>/cmd`, dashboard shows state, sent/captured %, Snap/Recalibrate.
+
+**Verified**: static scene → 2 frames sent out of 166 captured in 30 s (98.8% saved). MQTT `snap` → frame at server
+in < 2 s, both via `mosquitto_pub` and the dashboard button.
+
+**Broke / fixed**
+- RGB565 byte order from the new esp_jpeg-based decoder wasn't documented → firmware auto-detects it on the first frame
+  (correct order gives a far smoother image; wrong order scrambles green bits).
+- Commands silently vanished: the winget Mosquitto installer also starts a **Windows service** bound to 127.0.0.1/::1:1883,
+  so `mosquitto_pub` (localhost) talked to the service, not our LAN broker. Fix: stop/disable the service; publish via LAN IP.

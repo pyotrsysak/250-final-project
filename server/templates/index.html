@@ -26,12 +26,20 @@ async function refresh() {
   grid.innerHTML = cams.map(c => {
     const f = c.latest_frame;
     const ago = c.last_seen ? Math.round(Date.now() / 1000 - c.last_seen) + 's ago' : 'never';
+    const s = c.status || {};
+    const saved = s.captured ? ` · sent ${s.sent}/${s.captured} (${(100 * (1 - s.sent / s.captured)).toFixed(1)}% saved)` : '';
     return `<div class="cam">
       <b>${c.name}</b> <span class="${c.online ? 'on' : 'off'}">● ${c.online ? 'online' : 'offline'}</span>
-      <div class="meta">last seen ${ago}${f ? ` · frame #${f.id} (${f.kind})` : ''}${c.rssi ? ` · RSSI ${c.rssi}` : ''}</div>
+      ${s.state ? `<span class="meta"> · ${s.state}</span>` : ''}
+      <div class="meta">last seen ${ago}${f ? ` · frame #${f.id} (${f.kind})` : ''}${c.rssi ? ` · RSSI ${c.rssi}` : ''}${saved}</div>
       ${f ? `<img src="/api/frame/${f.id}.jpg">` : ''}
+      <div><button onclick="cmd(${c.id}, {snap: true})">Snap</button>
+           <button onclick="cmd(${c.id}, {recalibrate: true})">Recalibrate</button></div>
     </div>`;
   }).join('');
+}
+async function cmd(id, payload) {
+  await fetch(`/api/cam/${id}/cmd`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
 }
 refresh(); setInterval(refresh, 1500);
 </script>
