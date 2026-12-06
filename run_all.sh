@@ -18,10 +18,17 @@ echo "=== Did I Forget It? ==="
 [ -x venv/bin/python ] || echo "!! venv missing: python3 -m venv venv && venv/bin/pip install -r requirements.txt"
 IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
 case "$IP" in
-    172.20.10.*) echo "Wi-Fi: on the iPhone hotspot ($IP), cameras can reach this laptop." ;;
+    172.20.10.*) echo "Wi-Fi: on the iPhone hotspot ($IP)." ;;
     "")          echo "!! No Wi-Fi address. Join the phone hotspot (2.4 GHz / Maximize Compatibility)." ;;
     *)           echo "!! Wi-Fi is $IP, not the phone hotspot (172.20.10.x). The cameras only know the hotspot,"
                  echo "   so they will show Offline. Join the hotspot first." ;;
+esac
+# The ESP32-S3 only does 2.4 GHz. A Mac happily joins a 5 GHz hotspot, so "Mac is on the hotspot" isn't enough.
+BAND="$(system_profiler SPAirPortDataType 2>/dev/null | awk '/Current Network Information:/{f=1} f&&/Channel:/{print; exit}')"
+case "$BAND" in
+    *5GHz*|*6GHz*) echo "!! The hotspot is on 5 GHz ($(echo $BAND | sed 's/.*Channel: //')): the cameras can't see it."
+                   echo "   iPhone: Settings > Personal Hotspot > turn ON 'Maximize Compatibility', then rejoin the Mac." ;;
+    *2GHz*)        echo "Hotspot band: 2.4 GHz, good for the cameras." ;;
 esac
 PORT_PID="$(lsof -nP -iTCP:8000 -sTCP:LISTEN -t 2>/dev/null || true)"
 if [ -n "$PORT_PID" ]; then
