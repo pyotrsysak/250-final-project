@@ -82,11 +82,12 @@ status heartbeats are small and many-to-one, which suits pub/sub; MQTT's retaine
 | Time from change to correct state | **TBD (tools/trials.py)** |
 
 ## Limitations, causes, remedies
-- **Cameras and server must share a network; for the demo that is the phone hotspot**, so the phone can't
-  leave. Remedy (real product): Wi-Fi provisioning (ESP32 captive portal or BLE app) instead of a compiled
-  password; an always-on home hub (e.g. Raspberry Pi) already found by mDNS; or a cloud server with HTTPS,
-  MQTT over TLS and per-device tokens: same protocols, only the address changes. Telegram, Claude and live
-  location already work from anywhere.
+- **Cameras and server must share a network.** Cameras join the home Wi-Fi first and fall back to the phone
+  hotspot (in-class demo), so at home the phone can leave; but Wi-Fi passwords are compiled in and the laptop
+  must stay home and awake. Remedy (real product): Wi-Fi provisioning (ESP32 captive portal or BLE app); an
+  always-on home hub (e.g. Raspberry Pi) found by mDNS; or a cloud server with HTTPS, MQTT over TLS and
+  per-device tokens: same protocols, only the address changes. Telegram, Claude and live location already
+  work from anywhere.
 - **Low-res, washed-out OV3660 images** → cameras sit very close; remedy: diffuse light, matte surface.
 - **Thin or edge objects** change < 1–2% of pixels (a lighter sliver: 0.1%), near or below the gate; the
   confirmation look catches some. Remedy: color diff, lower gate, better lighting.
@@ -101,6 +102,9 @@ status heartbeats are small and many-to-one, which suits pub/sub; MQTT's retaine
 - **State goes stale:** a moved camera kept its old calibration; an unplugged camera's last state caused an
   alert. Now: stale-calibration warning, offline cameras skipped.
 - **Compare against a reference, not just the last frame:** slow removals slipped past frame-to-frame diffs.
+- **A big pixel difference is ambiguous:** a chess set and a controller on a close-up table changed 59% of the
+  pixels, as much as a moved camera. The "camera moved" warning now also needs two Claude answers in a row
+  saying the view itself changed.
 - **Rate limits must match the user's intent:** a 5-minute alert cooldown hid a forgotten wallet on our
   second departure; reminders are now once per item per departure.
 

@@ -4,11 +4,12 @@
 
 Calibration model: each camera has a calibrated BACKGROUND picture (taken with the surface cleared).
 Whenever the picture visibly changes (cheap pixel diff in zones.py), we ask:
-  new_objects(background, now, known) → {"blocked": bool, "present": [every object in NOW not in BACKGROUND]}
+  new_objects(background, now, known) → {"blocked": bool, "moved": bool, "present": [every object in NOW not in BACKGROUND]}
 zones.py then derives added/removed by comparing with the previous answer. Any object counts, not
 just a fixed list. At calibration time:
   list_zone_items(crop)               → {"blocked": bool, "present": [...]}   (just checks nothing's in the way)
 "blocked" = a hand/arm/body covers the area → caller ignores the frame.
+"moved" = the camera itself moved since calibration (not just objects covering the view) → "recalibrate" warning.
 
 Both return None on any failure; callers then keep the old baseline/state and retry on the next
 settled frame instead of logging bogus events.
@@ -77,6 +78,15 @@ LIST_SCHEMA = {
     "additionalProperties": False,
 }
 
+# new_objects also answers "moved": is NOW a different camera view than the BACKGROUND? A big pixel difference
+# can be a moved camera OR big objects covering the surface; only the moved camera means "recalibrate".
+NEW_OBJECTS_SCHEMA = {
+    "type": "object",
+    "properties": {"blocked": {"type": "boolean"}, "moved": {"type": "boolean"}, "present": _item_list},
+    "required": ["blocked", "moved", "present"],
+    "additionalProperties": False,
+}
+
 HINT_TEXT = """
 Hint from a basic object detector that is often wrong on these images (treat it with a grain of salt:
 use it only as a pointer to look more carefully, and report only what you can see yourself): {hints}."""
@@ -90,8 +100,13 @@ chargers, ...), not only the ones listed. Not furniture, fixtures, walls or the 
 with a short, generic, lowercase name of 1-2 words (one name per object; several pens = "pen"), using one of
 these standard names when it fits: {vocab}."""
 
-NEW_OBJECTS_PROMPT = """Two pictures of the same "{zone}" area in a home, from the same fixed low-resolution camera.
+NEW_OBJECTS_PROMPT = """Two pictures of the "{zone}" area in a home, from the same low-resolution camera.
 Image 1 is the calibrated BACKGROUND: how the area normally looks. Image 2 is NOW.
+
+Set "moved" to true only if the camera itself was moved or turned since the BACKGROUND: NOW shows a different
+surface, or the same surface from a clearly different position or angle (its edges, texture and the furniture
+around it are in different places). Objects put on or taken off the surface, a hand, lighting, shadows and
+small shifts of a few pixels do not count: then "moved" is false.
 
 List every object you can see in NOW that is not part of the BACKGROUND, i.e. anything that was placed there since.
 Objects that are also in the BACKGROUND are not new, even if lit differently or shifted slightly: leave them out.
@@ -171,10 +186,11 @@ def _with_hints(prompt, hints):
 
 def new_objects(background, now, known_items=(), zone_name="zone", hints=()):
     """background/now: JPEG bytes, path or PIL image of the same view.
-    Returns {"blocked": bool, "present": [objects in NOW not in BACKGROUND]} or None."""
+    Returns {"blocked": bool, "moved": bool (camera view changed), "present": [objects in NOW not in
+    BACKGROUND]} or None."""
     prompt = _with_hints(NEW_OBJECTS_PROMPT.format(zone=zone_name, known=", ".join(known_items) or "none",
                                                    vocab=", ".join(ITEM_VOCABULARY)), hints)
-    return _call(prompt, [_jpeg_bytes(background), _jpeg_bytes(now)], LIST_SCHEMA, "new_objects", _clean)
+    return _call(prompt, [_jpeg_bytes(background), _jpeg_bytes(now)], NEW_OBJECTS_SCHEMA, "new_objects", _clean)
 
 
 def list_zone_items(crop, zone_name="zone", hints=()):
@@ -288,4 +304,6 @@ def _clean(d):
     out = {k: sorted({normalize_item(i) for i in v if str(i).strip()})
            for k, v in d.items() if isinstance(v, list)}
     out["blocked"] = bool(d.get("blocked", False))
+    if "moved" in d:
+        out["moved"] = bool(d["moved"])
     return out

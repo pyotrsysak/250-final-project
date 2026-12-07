@@ -113,7 +113,7 @@ function cardBody(cam) {
         notice = `<div class="notice warn"><span>⚠️</span><div class="grow">Not calibrated yet: clear the surface, then calibrate.</div>
                   <button class="btn" onclick="calibrate(${z.id})">Calibrate</button></div>`;
     } else if (z.calib_stale) {
-        notice = `<div class="notice warn"><span>⚠️</span><div class="grow">The view is ${Math.round(z.calib_diff * 100)}% different from its calibration. Did the camera move?</div>
+        notice = `<div class="notice warn"><span>⚠️</span><div class="grow">The camera seems to have moved: the view is ${Math.round(z.calib_diff * 100)}% different from its calibration. Clear the surface and recalibrate.</div>
                   <button class="btn" onclick="openEditor(${cam.id})">Fix</button></div>`;
     }
     return `
@@ -219,7 +219,7 @@ function renderEditor() {
     const c = document.getElementById('edCalib');
     c.className = 'calib-state ' + (z.calibrated && !z.calib_stale ? 'ok' : 'warn');
     c.textContent = !z.calibrated ? '⚠ Not calibrated: the next still picture becomes the empty background.'
-        : z.calib_stale ? `⚠ The view is ${Math.round(z.calib_diff * 100)}% different from the calibration. If the camera moved, recalibrate.`
+        : z.calib_stale ? `⚠ The camera seems to have moved (the view is ${Math.round(z.calib_diff * 100)}% different from the calibration): clear the surface, then recalibrate.`
         : '✓ Calibrated on the empty surface.';
 }
 function toggleAny() { ed.any = !ed.any; renderEditor(); }

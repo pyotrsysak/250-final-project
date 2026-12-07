@@ -62,8 +62,12 @@ LLM_RETRY_S = float(os.getenv("ZONE_LLM_RETRY_S", 60))   # same picture after a 
 # The first frame after a change is often taken just as the hand leaves; and since the pixel gate only
 # re-asks the LLM when the picture changes, a single wrong answer would otherwise stick forever. 0 = off.
 CONFIRM_S = float(os.getenv("ZONE_CONFIRM_S", 10))
-# Picture differs this much from the calibration → probably the camera moved: the Home page says recalibrate.
-STALE_CALIB_FRAC = float(os.getenv("ZONE_STALE_CALIB_FRAC", 0.4))   # moved cam: 0.54-0.92; a cup: ~0.15
+# "Camera moved → recalibrate" warning. Pixels alone can't tell a moved camera (0.54-0.92 different from the
+# calibration) from big objects covering a close-up surface (chess set + controller: 0.59). So: the picture must
+# be at least this different AND Claude's last MOVED_VOTES checks must all say the view itself changed (asked
+# in the same call that lists objects). One vote isn't enough: on ambiguous frames Claude's answer flips.
+STALE_CALIB_FRAC = float(os.getenv("ZONE_STALE_CALIB_FRAC", 0.4))
+MOVED_VOTES = 2
 
 # zone id → (crop, ts) of the last LLM call that came back blocked/failed. With a frame every 5 s, a hand
 # resting on the desk (or a camera that's just covered) would otherwise cost an LLM call per frame.
@@ -71,6 +75,7 @@ _last_unusable = {}
 _confirm_due = {}     # zone id → ts after which one confirmation LLM look is due
 _calib_diff = {}      # zone id → latest pixel diff vs the calibration (for the stale-calibration warning)
 _calib_cache = {}     # zone id → (calib frame id, calib crop), so the background isn't re-decoded per frame
+_moved_votes = {}     # zone id → Claude's last MOVED_VOTES answers to "did the camera move?" (newest last)
 
 _q = queue.Queue()
 _worker = None
@@ -146,7 +151,16 @@ def process_frame(frame, yolo):
         frac = diff_fraction(base_crop, crop)
         record_metric("zone_diff_frac", frac)
         confirming = False
-        if frac < ZONE_CHANGE_FRAC:
+        # Very different from the calibration but not enough "did it move?" answers yet (e.g. after a server
+        # restart, nothing changing): ask Claude anyway, until MOVED_VOTES answers are in. Not while a
+        # confirmation look is pending: that one will give the next answer.
+        view_check = (_calib_diff[z["id"]] >= STALE_CALIB_FRAC and z["id"] not in _confirm_due
+                      and len(_moved_votes.get(z["id"], [])) < MOVED_VOTES)
+        if frac < ZONE_CHANGE_FRAC and view_check:
+            confirming = True     # no extra confirmation look scheduled for this one
+            log.info(f"[zones] '{z['name']}' {_calib_diff[z['id']]:.0%} different from the calibration "
+                     f"→ asking Claude whether the camera moved")
+        elif frac < ZONE_CHANGE_FRAC:
             due = _confirm_due.get(z["id"])
             if not (due and frame["ts"] >= due):
                 # Unchanged → keep the SAME baseline (refreshing it every quiet frame would let a slow change
@@ -172,6 +186,7 @@ def process_frame(frame, yolo):
                 record_metric("zone_occluded_llm", 1)
             continue
         _last_unusable.pop(z["id"], None)
+        _note_moved_vote(z, result.get("moved", False))
         if confirming or CONFIRM_S <= 0:
             _confirm_due.pop(z["id"], None)
         else:
@@ -195,17 +210,30 @@ def process_frame(frame, yolo):
 
 
 def _note_calib_diff(z, frac):
-    prev = _calib_diff.get(z["id"])
+    was = calib_status(z["id"])[1]
     _calib_diff[z["id"]] = frac
-    if frac >= STALE_CALIB_FRAC and (prev is None or prev < STALE_CALIB_FRAC):
-        log.warning(f"[zones] '{z['name']}': picture is {frac:.0%} different from the calibration. "
-                    f"If the camera moved, clear the surface and Calibrate again.")
+    _log_if_stale(z, was)
+
+
+def _note_moved_vote(z, moved):
+    was = calib_status(z["id"])[1]
+    _moved_votes[z["id"]] = (_moved_votes.get(z["id"], []) + [bool(moved)])[-MOVED_VOTES:]
+    _log_if_stale(z, was)
+
+
+def _log_if_stale(z, was_stale):
+    if calib_status(z["id"])[1] and not was_stale:
+        log.warning(f"[zones] '{z['name']}': the camera seems to have moved (picture {_calib_diff[z['id']]:.0%} "
+                    f"different from the calibration, Claude agrees). Clear the surface and Calibrate again.")
 
 
 def calib_status(zone_id):
-    """For the Home page camera cards: (latest diff vs calibration or None, looks stale?)."""
+    """For the Home page camera cards: (latest diff vs calibration or None, camera moved?).
+    Moved = picture very different from the calibration AND Claude's last MOVED_VOTES answers all say the
+    view changed. Big objects covering the surface make the picture very different too, but Claude says no."""
     d = _calib_diff.get(zone_id)
-    return d, d is not None and d >= STALE_CALIB_FRAC
+    votes = _moved_votes.get(zone_id, [])
+    return d, (d is not None and d >= STALE_CALIB_FRAC and len(votes) == MOVED_VOTES and all(votes))
 
 
 def _skip_llm_retry(z, crop):
@@ -238,6 +266,7 @@ def _calibrate(z, frame, crop, hints=()):
     update_baseline(z["id"], frame["id"])
     update_zone_state(z["id"], [], frame["id"])   # nothing is "new" relative to itself
     _calib_diff[z["id"]] = 0.0
+    _moved_votes.pop(z["id"], None)
     log.info(f"[zones] '{z['name']}' CALIBRATED on frame {frame['id']} (background has: {result['present'] or 'nothing'})")
 
 
@@ -372,7 +401,7 @@ def recalibrate(zone_id=None):
         db.execute("DELETE FROM baselines WHERE zone_id=?", (zone_id,))
     db.commit()
     db.close()
-    for d in (_calib_diff, _confirm_due, _calib_cache):
+    for d in (_calib_diff, _confirm_due, _calib_cache, _moved_votes):
         d.clear() if zone_id is None else d.pop(zone_id, None)
     log.info(f"[zones] Recalibrate: {n} zone(s) will re-calibrate on their next clean frame")
     return n

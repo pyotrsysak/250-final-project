@@ -22,6 +22,9 @@
 //           {"mask":[[x,y,w,h],...]} (normalized 0-1) {"reboot":true}
 //     Tunables + mask persist in NVS (Preferences), so live tuning survives reboots.
 //
+// Wi-Fi: home Wi-Fi (optional WIFI2 in config.h) first when in range, else the phone hotspot; the laptop is
+//   found by mDNS name on either network, so nothing needs reflashing when its IP changes.
+//
 // Protocol (CLAUDE.md §5): POST http://<server>:<port>/api/frame, raw JPEG body,
 //   headers X-Cam-Id, X-Kind, X-Seq, X-Captured, X-Sent (X-Preset only for patrol).
 //
@@ -241,18 +244,54 @@ void loadSettings() {
 }
 
 // ================================================================ network
+// Known Wi-Fi networks in PRIORITY order: the optional WIFI2 (home Wi-Fi) first when it's in range, the phone
+// hotspot (WIFI_SSID) as the fallback. Priority, not signal strength: the camera must be on the same network as
+// the laptop, and at home that's the home Wi-Fi. Without WIFI2 in config.h this behaves exactly as before.
+#if defined(WIFI2_SSID) && !defined(WIFI2_SERVER_IP)
+#define WIFI2_SERVER_IP SERVER_IP_FALLBACK
+#endif
+struct KnownNet {
+  const char *ssid, *pass, *serverIp;   // serverIp = fallback if mDNS can't find the laptop on that network
+};
+const KnownNet NETS[] = {
+#ifdef WIFI2_SSID
+  {WIFI2_SSID, WIFI2_PASS, WIFI2_SERVER_IP},
+#endif
+  {WIFI_SSID, WIFI_PASS, SERVER_IP_FALLBACK},
+};
+const int N_NETS = sizeof(NETS) / sizeof(NETS[0]);
+int netIdx = N_NETS - 1;   // the network we're on
+
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(("cam" + String(CAM_ID)).c_str());
   WiFi.setSleep(false);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  LOGF("Wi-Fi: connecting to '%s'...", WIFI_SSID);
+  netIdx = N_NETS - 1;   // nothing known in range -> try the hotspot (as before)
+  if (N_NETS > 1) {      // one scan (~2 s), then the first known network that is in range
+    WiFi.disconnect();
+    int n = WiFi.scanNetworks();
+    bool found = false;
+    for (int k = 0; k < N_NETS && !found; k++) {
+      for (int i = 0; i < n; i++) {
+        if (WiFi.SSID(i) == NETS[k].ssid) {
+          netIdx = k;
+          found = true;
+          break;
+        }
+      }
+    }
+    WiFi.scanDelete();
+    LOGF("Wi-Fi scan: %d networks, %s", n, found ? "a known one is in range" : "no known one, trying the hotspot");
+  }
+  WiFi.begin(NETS[netIdx].ssid, NETS[netIdx].pass);
+  LOGF("Wi-Fi: connecting to '%s'...", NETS[netIdx].ssid);
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED) {
     delay(250);
     Serial.print(".");
     if (millis() - t0 > 20000) {
-      LOGF("\n!! Wi-Fi timeout (2.4GHz? 'Maximize Compatibility' on?). Rebooting.");
+      LOGF("\n!! Wi-Fi timeout on '%s' (2.4GHz? hotspot 'Maximize Compatibility' on?). Rebooting.",
+           NETS[netIdx].ssid);
       ESP.restart();
     }
   }
@@ -266,8 +305,8 @@ void resolveServer() {
   if (!mdnsStarted) mdnsStarted = MDNS.begin(("cam" + String(CAM_ID)).c_str());
   if (mdnsStarted) ip = MDNS.queryHost(SERVER_MDNS_NAME, 3000);
   if (ip == IPAddress(0, 0, 0, 0)) {
-    LOGF("mDNS lookup of %s.local failed -> fallback IP %s", SERVER_MDNS_NAME, SERVER_IP_FALLBACK);
-    ip.fromString(SERVER_IP_FALLBACK);
+    LOGF("mDNS lookup of %s.local failed -> fallback IP %s", SERVER_MDNS_NAME, NETS[netIdx].serverIp);
+    ip.fromString(NETS[netIdx].serverIp);
   } else {
     LOGF("mDNS: %s.local = %s", SERVER_MDNS_NAME, ip.toString().c_str());
   }
@@ -403,6 +442,7 @@ void loop() {
   if (WiFi.status() != WL_CONNECTED) {
     LOGF("Wi-Fi lost, reconnecting");
     connectWiFi();
+    resolveServer();   // may be a different network now (home Wi-Fi <-> hotspot): find the laptop again
   }
   if (postFailStreak >= 5) {
     LOGF("5 POST failures in a row, re-resolving server");

@@ -37,7 +37,8 @@ A Flask dashboard shows live views, setup, an event timeline and metrics.
 - 3× FORIOT ESP32-S3-CAM (ESP32-S3-WROOM N16R8: 16 MB flash, 8 MB octal PSRAM, OV3660 camera).
 - 1× mini pan-tilt kit with 2× SG90-class micro servos (for cam 1; patrol mode is optional and not part
   of the core system).
-- Laptop (macOS) as the server; a phone hotspot (2.4 GHz, iPhone "Maximize Compatibility") as the network.
+- Laptop (macOS) as the server; home Wi-Fi (2.4 GHz band) at home, a phone hotspot (2.4 GHz, iPhone
+  "Maximize Compatibility") anywhere else, e.g. the in-class demo.
 - USB-C cables and USB chargers (2 A per port recommended).
 
 **Servo wiring (cam 1, optional):** servo red → breadboard 5 V rail, brown → GND rail, orange (signal) →
@@ -99,8 +100,9 @@ Camera tunables sent over MQTT are saved in the camera's flash (NVS), so live tu
 3. Board settings: **ESP32S3 Dev Module**, PSRAM **OPI PSRAM**, Flash Size **16MB**, **USB CDC On Boot: Enabled**,
    Partition **16M Flash (3MB APP/9.9MB FATFS)**.
 4. Copy `firmware/cam_node/config.example.h` → `config.h` (gitignored) and set `CAM_ID` (1–3), `WIFI_SSID` /
-   `WIFI_PASS` (2.4 GHz), `SERVER_MDNS_NAME` (output of `scutil --get LocalHostName` on the Mac, without
-   `.local`) and `SERVER_IP_FALLBACK`.
+   `WIFI_PASS` (the phone hotspot), `SERVER_MDNS_NAME` (output of `scutil --get LocalHostName` on the Mac,
+   without `.local`) and `SERVER_IP_FALLBACK`. Optional: `WIFI2_SSID` / `WIFI2_PASS` for the home Wi-Fi: the
+   camera joins it first when it's in range and falls back to the hotspot otherwise.
 5. Flash `firmware/cam_node/cam_node.ino`. If upload fails: hold BOOT, tap RST, release BOOT, upload, then tap RST.
    Camera pin map: `CAMERA_MODEL_ESP32S3_EYE` (in `camera_pins.h`).
 
@@ -121,19 +123,22 @@ cp .env.example .env        # then fill in the keys below
 
 ## How to run
 ```bash
-./run_all.sh          # demo day: checks Wi-Fi is the hotspot, keeps the Mac awake, starts everything, opens the dashboard
+./run_all.sh          # checks the network (stops on a 5 GHz hotspot), keeps the Mac awake, starts everything, opens the dashboard
 # or
 ./run_server.sh       # same server start without the extras
 ```
-Dashboard: <http://localhost:8000>. The cameras find the laptop by mDNS name, so a new IP on the hotspot
-needs no reflash.
+Dashboard: <http://localhost:8000>. The cameras find the laptop by mDNS name, so a new IP on either
+network needs no reflash.
 
-**Startup checklist (every time, in this order):**
+**At home (cameras flashed with `WIFI2_SSID`):** Mac on the home Wi-Fi → `./run_all.sh` → plug in the
+cameras → steps 4–6 below. Your phone can leave: alerts, questions and live location go over the internet.
+
+**Startup checklist on the phone hotspot (in class / no home Wi-Fi; every time, in this order):**
 1. **iPhone:** Settings → Personal Hotspot → *Allow Others to Join* **on**, *Maximize Compatibility* **on**
    (2.4 GHz; the ESP32-S3 cannot see 5 GHz). Leave that screen open until step 4 is done: the iPhone may
    stop advertising the hotspot once the screen locks.
 2. **Mac:** join the hotspot first; it keeps the hotspot alive.
-3. **Terminal:** `./run_all.sh`. It refuses to start until the Mac is on the hotspot at 2.4 GHz.
+3. **Terminal:** `./run_all.sh`. On the hotspot it refuses to start until it's 2.4 GHz.
 4. **Cameras:** plug in (or press reset). Each needs ~20–40 s to boot, join and find the server; 60 s after
    start the script prints `=== Cameras online: … ===`. A camera that stays offline: unplug it, plug it back
    in with the Personal Hotspot screen open.
@@ -148,7 +153,8 @@ webcam with the exact firmware protocol (HTTP frames, MQTT status, answers `snap
 records what the system detected; `python tools/metrics_report.py` prints the numbers used in the write-up.
 
 ## How to use
-1. **Network:** phone hotspot on (2.4 GHz), Mac joined to it, cameras powered → their cards show "Live" on Home.
+1. **Network:** Mac and cameras on the same network (home Wi-Fi, or the phone hotspot at 2.4 GHz), cameras
+   powered → their cards show "Live" on Home.
 2. **Home page, per camera (Edit):** clear the surface → **Calibrate** → wait for "✓ Calibrated" → put things back.
    Name the camera ("desk"; used in alerts). Every camera always reminds you about the **core items**
    (🔔 bar at the top of Home → Edit); per camera, add extras or switch on **Anything left on this surface**
@@ -192,8 +198,9 @@ filtering, frame funnel, Claude and alert latency, Claude calls per hour, trial 
 **Services / tools:** Mosquitto (MQTT broker), Telegram Bot API, Anthropic API (Claude), SQLite.
 
 ## Known limitations
-- **Same network:** cameras and server must share a network; for the demo that is the phone hotspot, so the
-  phone can't really leave. A real install would use home Wi-Fi with an always-on server (see the write-up).
+- **Same network:** cameras and server must share a network. At home that's the home Wi-Fi (the phone can
+  leave); for the in-class demo it's the phone hotspot, so there the phone can't really leave. The laptop must
+  stay home and awake; a real install would use an always-on box (e.g. a Raspberry Pi).
 - **Image quality:** the OV3660 frames are low-resolution and washed out, so cameras must sit close to the
   surface; thin objects at the frame edge change < 1% of pixels and are mainly caught by the confirmation look.
 - **LLM latency / cost:** ~1.7 s per check, two checks per change (change + confirmation); answers can still be

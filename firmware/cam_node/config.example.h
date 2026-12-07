@@ -4,9 +4,16 @@
 
 #define CAM_ID 2                       // 1 = pan-tilt patrol cam, 2 and 3 = fixed
 
-// Phone hotspot, 2.4 GHz (iPhone: turn ON "Maximize Compatibility")
+// Phone hotspot, 2.4 GHz (iPhone: turn ON "Maximize Compatibility"). Always the fallback network.
 #define WIFI_SSID "YOUR_HOTSPOT_NAME"
 #define WIFI_PASS "YOUR_HOTSPOT_PASSWORD"
+
+// Optional: home Wi-Fi. When it's in range the camera joins it FIRST (hotspot only if it's not there), so at
+// home the laptop must be on the home Wi-Fi too. Needs a 2.4 GHz band (most routers: same name for 2.4 and
+// 5 GHz is fine) and a plain password: no login page, no school/work account (USC Wi-Fi won't work).
+// #define WIFI2_SSID "YOUR_HOME_WIFI"
+// #define WIFI2_PASS "YOUR_HOME_WIFI_PASSWORD"
+// #define WIFI2_SERVER_IP "192.168.1.135"   // optional fallback if mDNS fails there (Mac on home Wi-Fi: ipconfig getifaddr en0)
 
 // Server discovery: try mDNS first, fall back to fixed IP.
 // On the Mac:  scutil --get LocalHostName   -> e.g. "pete-mbp"  (no ".local")

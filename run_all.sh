@@ -16,16 +16,17 @@ echo "=== Did I Forget It? ==="
 # --- checks that cost us time before ---
 [ -f .env ] || echo "!! .env missing: copy .env.example to .env and add the Telegram + Claude keys."
 [ -x venv/bin/python ] || echo "!! venv missing: python3 -m venv venv && venv/bin/pip install -r requirements.txt"
-# Network: the cameras only know the iPhone hotspot, and the ESP32-S3 only does 2.4 GHz. A Mac happily
-# joins a 5 GHz hotspot, so "Mac is on the hotspot" isn't enough. A printed warning scrolled away under the
-# server log twice, so a wrong network now stops here until it's fixed.
+# Network: the cameras know the iPhone hotspot (and, if set in config.h, the home Wi-Fi, which they prefer).
+# The ESP32-S3 only does 2.4 GHz, and a Mac happily joins a 5 GHz hotspot, so "Mac is on the hotspot" isn't
+# enough. A printed warning scrolled away under the server log twice, so a 5 GHz hotspot now stops here.
 net_problem() {   # prints what's wrong and returns 0 (true) if the cameras can't reach this Mac
     IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
     case "$IP" in
         172.20.10.*) ;;
-        "") echo "!! No Wi-Fi address. Join the phone hotspot."; return 0 ;;
-        *)  echo "!! Wi-Fi is $IP, not the phone hotspot (172.20.10.x): the cameras would show Offline."
-            echo "   Join the hotspot."; return 0 ;;
+        "") echo "!! No Wi-Fi address. Join the home Wi-Fi or the phone hotspot."; return 0 ;;
+        *)  echo "Wi-Fi: $IP (not the phone hotspot). Fine if this is the home Wi-Fi in the cameras' config.h"
+            echo "   (WIFI2_SSID); cameras that only know the hotspot will show Offline."
+            return 1 ;;
     esac
     BAND="$(system_profiler SPAirPortDataType 2>/dev/null | awk '/Current Network Information:/{f=1} f&&/Channel:/{print; exit}')"
     case "$BAND" in
@@ -71,7 +72,7 @@ cams = json.load(sys.stdin); now = time.time()
 on  = [c["name"] for c in cams if c.get("last_seen") and now - c["last_seen"] < 30]
 off = [c["name"] for c in cams if c["name"] not in on]
 print("\n=== Cameras online: " + (", ".join(on) or "NONE") + ("   offline: " + ", ".join(off) if off else "") + " ===")
-if off: print("    offline = not powered, or it cannot see the hotspot (2.4 GHz / Maximize Compatibility). Power-cycle it.\n")
+if off: print("    offline = not powered, or it cannot see this network (hotspot: 2.4 GHz / Maximize Compatibility). Power-cycle it.\n")
 ' 2>/dev/null || true ) &
 
 # caffeinate -i: the Mac must not idle-sleep mid-demo (a sleeping laptop = cameras "offline",
