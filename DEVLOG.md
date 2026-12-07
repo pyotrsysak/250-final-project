@@ -302,3 +302,23 @@ Cam 3 wouldn't connect after a reset. Same cause as Dec 6: the hotspot was on ch
 **Fix:** Claude already gets the calibration photo and the current photo on every check, so the same call now also answers `"moved"`: did the camera itself move or turn (different surface or angle), ignoring objects, hands, lighting? No extra call. Tested with the real API on real frame pairs: objects covering the table (59%) → not moved, 2/2 runs; cam 2 and cam 3 after being moved → moved, 2/2; same view on Dec 5 → not moved. One borderline frame (same dark table, paper towel roll elsewhere) said not moved, and on one ambiguous cam 1 frame the answer **flipped** between runs. So the warning needs **≥ 40% pixel difference AND Claude's last 2 answers both "moved"**: the confirmation look that follows every change supplies the second answer for free. After a server restart, a still picture that is ≥ 40% off gets asked twice so the warning comes back. Scripted test (`test_moved_logic`): objects → no warning; moved → warning after the 2nd answer; restart → back after 2 calls, then no more; recalibrate → gone. Existing suites still pass (rules test updated: camera departure is off by default since Dec 5, the test now turns it on).
 
 **Home Wi-Fi for the cameras.** The cameras only knew the hotspot: in a real install they'd go offline the moment your phone leaves. `config.h` can now name a second network (`WIFI2_SSID` / `WIFI2_PASS`, optional `WIFI2_SERVER_IP`). On boot and after losing Wi-Fi, the camera scans once and joins the first known network in range, **home Wi-Fi first, hotspot as fallback** (priority, not signal strength: it must be on the laptop's network, and at home that's the home Wi-Fi), then finds the laptop again by mDNS (it may be a new network). Without `WIFI2_*` the firmware behaves exactly as before. `run_all.sh` no longer refuses a non-hotspot network (it still stops on a 5 GHz hotspot). Needs a reflash of each camera; not compiled on this Mac (no ESP32 core installed here).
+
+## [firmware] 2026-12-07 (Mon) ~3 PM — all 3 cams on home Wi-Fi + hotspot fallback; flashing lessons
+
+- Reflashed cams 1–3 with the dual-network firmware (`WIFI2_*` = home Wi-Fi first, hotspot as fallback; laptop found by
+  mDNS `Ryans-MacBook-Pro-244.local` on either). All three came online on the Mac at home (RSSI −26…−35 dBm).
+- **Rule:** cameras and the Mac must be on the **same** network. At home both on home Wi-Fi; in class no home Wi-Fi is in
+  range, so the cams fall back to the hotspot and the Mac must be on the hotspot too.
+
+**Flashing lessons (these boards, Windows, arduino-cli):**
+- Auto-reset into the bootloader doesn't work while our firmware is printing logs (`Invalid head of packet 0x1B`).
+  Manual: hold BOOT, tap RST, release BOOT → the board re-enumerates on a new COM port (COM7/8/9 here) → upload works.
+- After flashing from download mode the board often **stays in the bootloader**. Instead of RST/replug:
+  `esptool --chip esp32s3 -p COMx --before no-reset --after watchdog-reset chip-id` boots the new firmware.
+- "ESP32 Family Device" in `arduino-cli board list` is just the native-USB port name — shown both in the bootloader and
+  while running. Confirm a board is running from the dashboard (uptime resetting), not from the port name.
+- Serial over the native USB port was unreliable from scripts (no bytes / USB re-enumeration); the dashboard + MQTT
+  status were a better health check than the serial log.
+- Weak Wi-Fi (< about −70 dBm) caused ~30 s stalls (HTTP/MQTT timeouts) without a reboot → keep the hotspot phone central.
+- winget's Mosquitto installer also starts a Windows **service** on localhost:1883 that silently swallowed test commands
+  (only relevant when testing on the Windows laptop).
