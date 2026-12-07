@@ -290,3 +290,7 @@ cam 2 watching only the lighter (cup and spoon also on the desk):
 **Tests:** scripted rules tests updated (a second departure reminds again; the same trip doesn't repeat; core items count on every camera; editing core items changes the next check). All suites pass: rules, watched items, location, confirmation look, "anything" mode.
 
 **Bug caught in the browser:** every item on the Items page was tagged "🔔 cam1" because cam1 is set to "anything". The tag now only names cameras that remind about that item explicitly (core or extra).
+
+## [server] Hotspot on 5 GHz again; run_all.sh now blocks (Dec 7, 2026, ~2 PM)
+
+Cam 3 wouldn't connect after a reset. Same cause as Dec 6: the hotspot was on channel 149 (5 GHz) because Maximize Compatibility was off, so only the Mac had joined. `run_all.sh` did print a warning, but kept going and the server log scrolled it away. Now the network check **stops and waits** (Enter = check again, `s` = start anyway, e.g. for `fake_cam.py`), and 60 s after start the script prints which cameras have checked in. The README has a numbered startup checklist (iPhone → Mac → `./run_all.sh` → cameras → dashboard).

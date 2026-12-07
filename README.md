@@ -128,6 +128,19 @@ cp .env.example .env        # then fill in the keys below
 Dashboard: <http://localhost:8000>. The cameras find the laptop by mDNS name, so a new IP on the hotspot
 needs no reflash.
 
+**Startup checklist (every time, in this order):**
+1. **iPhone:** Settings → Personal Hotspot → *Allow Others to Join* **on**, *Maximize Compatibility* **on**
+   (2.4 GHz; the ESP32-S3 cannot see 5 GHz). Leave that screen open until step 4 is done: the iPhone may
+   stop advertising the hotspot once the screen locks.
+2. **Mac:** join the hotspot first; it keeps the hotspot alive.
+3. **Terminal:** `./run_all.sh`. It refuses to start until the Mac is on the hotspot at 2.4 GHz.
+4. **Cameras:** plug in (or press reset). Each needs ~20–40 s to boot, join and find the server; 60 s after
+   start the script prints `=== Cameras online: … ===`. A camera that stays offline: unplug it, plug it back
+   in with the Personal Hotspot screen open.
+5. **Dashboard, Home:** every card says **Live**; a "camera moved" warning → clear that surface → **Calibrate**.
+   The top bar should say **Home** (press *I'm back* if it says Away).
+6. Stop everything: **Ctrl-C** in that Terminal window.
+
 **Without hardware:** `python tools/fake_cam.py --cam 3 --mode change` simulates a camera from the laptop
 webcam with the exact firmware protocol (HTTP frames, MQTT status, answers `snap`).
 
