@@ -34,7 +34,7 @@ status heartbeats are small and many-to-one, which suits pub/sub; MQTT's retaine
 2. **Calibration diff + open-vocabulary vision LLM.** Each camera has a calibrated picture of its empty
    surface. A cheap 96×72 brightness-normalized pixel diff against the last checked frame (gate: 1% of pixels)
    decides whether to spend an LLM call. Claude gets BACKGROUND + NOW and returns strict JSON: every object
-   in NOW that is not in the background (any object, named with ~53 standard names when they fit). That list
+   in NOW that is not in the background (any object, named with ~50 standard names when they fit). That list
    is the camera's state; `item_added` / `item_removed` are computed in code.
 3. **Occlusion handling.** A confident YOLO person box (≥ 0.6) skips the frame; otherwise Claude reports
    `blocked` when a hand or arm covers the surface. Blocked frames never change state or become a baseline.

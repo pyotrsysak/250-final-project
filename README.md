@@ -15,7 +15,7 @@ A Flask dashboard shows live views, setup, an event timeline and metrics.
 - **On-device change detection** (ESP32, C++): IDLE → MOTION → SETTLING state machine on 80×60 thumbnails;
   ~97% of captured frames never leave the camera.
 - **"Anything new" detection:** each camera is calibrated on its empty surface; any object that wasn't in
-  the calibration is reported, named or not (open vocabulary, ~53 standard names such as keys, wallet, pen,
+  the calibration is reported, named or not (open vocabulary, ~50 standard names such as keys, wallet, pen,
   lighter, notebook).
 - **Core items** (default: wallet, keys, ID card) are watched on every camera; each camera can add extras
   or watch "anything left here".

@@ -46,13 +46,13 @@ OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-4o-mini')
 ITEM_VOCABULARY = [
     # carry-with
     "keys", "wallet", "phone", "airpods case", "earbuds", "headphones", "charger", "id card", "badge",
-    "cards", "cash", "glasses", "sunglasses", "watch", "medication", "lip balm", "lighter", "vape",
+    "cards", "cash", "glasses", "sunglasses", "watch", "medication", "lip balm", "lighter",
     "backpack", "bag", "umbrella", "hat",
     # college desk
     "laptop", "tablet", "mouse", "calculator", "pen", "pencil", "highlighter", "marker", "eraser",
     "notebook", "textbook", "book", "paper", "sticky notes", "folder", "binder", "stapler", "scissors",
     "tape", "ruler", "usb drive", "cable", "remote", "water bottle", "mug", "cup", "can", "snack",
-    "hand sanitizer", "tissues", "lotion",
+    "hand sanitizer", "tissues",
 ]
 # Common synonyms → standard name, so alerts/take-with matching stay consistent
 ALIASES = {

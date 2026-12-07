@@ -210,9 +210,9 @@ function renderEditor() {
     document.getElementById('edCore').innerHTML = CORE.length
         ? `Always: your core items (<b>${CORE.map(esc).join(', ')}</b>), on every camera. <a href="#" onclick="closeEditor(); openCore(); return false">Change core items</a>`
         : `No core items set. <a href="#" onclick="closeEditor(); openCore(); return false">Add some</a>`;
-    // Things seen here first, then what's selected, then the standard names (core items are already covered)
+    // Things seen here, what's selected and the standard names, A-Z (core items are already covered)
     const names = [...new Set([...(z.items || []), ...(z.seen_items || []), ...ed.items, ...ed.extra, ...VOCAB])]
-        .filter(n => !CORE.includes(n));
+        .filter(n => !CORE.includes(n)).sort((a, b) => a.localeCompare(b));
     const pick = document.getElementById('edPick');
     pick.classList.toggle('disabled', ed.any);
     pick.innerHTML = names.map(n => `<button class="${ed.items.has(n) ? 'on' : ''}" data-n="${esc(n)}">${esc(n)}</button>`).join('');
@@ -272,7 +272,7 @@ function closeCore() {
 }
 function renderCore() {
     const seen = LIVE ? LIVE.cameras.flatMap(c => c.zones.flatMap(z => [...(z.items || []), ...(z.seen_items || [])])) : [];
-    const names = [...new Set([...core.extra, ...core.items, ...VOCAB, ...seen])];
+    const names = [...new Set([...core.extra, ...core.items, ...VOCAB, ...seen])].sort((a, b) => a.localeCompare(b));
     document.getElementById('corePick').innerHTML =
         names.map(n => `<button class="${core.items.has(n) ? 'on' : ''}" data-n="${esc(n)}">${esc(n)}</button>`).join('');
 }
