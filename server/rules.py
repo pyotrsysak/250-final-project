@@ -185,7 +185,7 @@ def on_item_removed(zone, item, frame, event_id):
     _set_cooldown('item_removed', zone["id"], item)
     from server import notify
     from server.annotate import annotate
-    notify.send_alert(f"⚠️ {item.capitalize()} was removed from the {zone['name']} while you're away.",
+    notify.send_alert(f"{item.capitalize()} was removed from the {zone['name']} while you're away.",
                       photo=annotate(frame["path"], zones=[zone], crop_zone=zone),
                       event_id=event_id, t_origin=frame["ts"])
 
@@ -312,7 +312,7 @@ def check_forgotten_items(t0=None):
                                        details={"zone": zone['name']}))
         what = left[0] if len(left) == 1 else ", ".join(left[:-1]) + " and " + left[-1]
         photo = annotate(frame['path'], zones=[zone], crop_zone=zone) if frame else None
-        notify.send_alert(f"📸 You left your {what} on the {zone['name']}!", photo=photo,
+        notify.send_alert(f"You left your {what} on the {zone['name']}!", photo=photo,
                           event_id=event_ids, t_origin=t0)
         alerted.append((zone['name'], left))
     db.close()
@@ -335,7 +335,7 @@ def check_intrusion(frame, yolo, person_conf=None):
     from server import notify
     from server.annotate import annotate
     what = "Person detected" if person else "Motion"
-    notify.send_alert(f"🚨 {what} on cam{cam_id} while you're away. If that's you, send /home.",
+    notify.send_alert(f"{what} on cam{cam_id} while you're away. If that's you, send /home.",
                       photo=annotate(frame["path"], yolo.get("detections", [])),
                       event_id=event_id, t_origin=frame["ts"])
     log.info(f"[rules] Intrusion on cam {cam_id}: {what.lower()} ({frame['kind']} frame)")
@@ -357,11 +357,11 @@ def check_battery():
     if was_plugged and not plugged and not _in_cooldown('unplugged', None, None):
         _set_cooldown('unplugged', None, None)
         eid = log_event('unplugged', details={"pct": batt.percent})
-        notify.send_alert(f"🔌 Laptop unplugged while you're away (battery {batt.percent:.0f}%).", event_id=eid)
+        notify.send_alert(f"Laptop unplugged while you're away (battery {batt.percent:.0f}%).", event_id=eid)
     if not plugged and batt.percent <= BATTERY_LOW_PCT and not _in_cooldown('battery_low', None, None):
         _set_cooldown('battery_low', None, None)
         eid = log_event('battery_low', details={"pct": batt.percent})
-        notify.send_alert(f"🪫 Laptop battery low ({batt.percent:.0f}%) while you're away.", event_id=eid)
+        notify.send_alert(f"Laptop battery low ({batt.percent:.0f}%) while you're away.", event_id=eid)
 
 
 def _tick_loop():

@@ -8,7 +8,7 @@
     </div>
 </div>
 <div class="core-bar">
-    <span class="lbl">🔔 Core items</span>
+    <span class="lbl">Core items</span>
     <span class="items" id="coreChips"></span>
     <span class="muted">Every camera reminds you about these when you leave.</span>
     <button class="btn" onclick="openCore()">Edit</button>
@@ -24,7 +24,7 @@
 <!-- Camera editor: name, what to alert on, calibration -->
 <div class="scrim" id="scrim" onclick="closeEditor(); closeCore()"></div>
 <aside class="drawer" id="drawer" aria-label="Edit camera">
-    <header><h2 id="edTitle">Edit camera</h2><button class="btn ghost" onclick="closeEditor()" aria-label="Close">✕</button></header>
+    <header><h2 id="edTitle">Edit camera</h2><button class="btn ghost" onclick="closeEditor()" aria-label="Close">×</button></header>
     <div class="content">
         <div class="field">
             <div class="label">What does this camera watch?</div>
@@ -64,7 +64,7 @@
 
 <!-- Core items: reminded about on every camera (server/items.py) -->
 <aside class="drawer" id="coreDrawer" aria-label="Core items">
-    <header><h2>Core items</h2><button class="btn ghost" onclick="closeCore()" aria-label="Close">✕</button></header>
+    <header><h2>Core items</h2><button class="btn ghost" onclick="closeCore()" aria-label="Close">×</button></header>
     <div class="content">
         <p class="muted">Whenever you leave, every camera checks for these. If one is still on a surface, you get a
             Telegram reminder with the photo. Each camera can add its own extras in its Edit panel.</p>
@@ -101,19 +101,19 @@ function cardBody(cam) {
     const extra = w.items.filter(i => !CORE.includes(i));
     const isWatched = i => w.any || CORE.includes(i) || w.items.includes(i);
     const chips = items.length
-        ? `<div class="items">${items.map(i => `<span class="item ${isWatched(i) ? 'watched' : ''}">${isWatched(i) ? '🔔 ' : ''}${esc(i)}</span>`).join('')}</div>`
+        ? `<div class="items">${items.map(i => `<span class="item ${isWatched(i) ? 'watched' : ''}">${esc(i)}</span>`).join('')}</div>`
         : `<div class="clear-note">${z.calibrated ? 'Nothing here: the surface looks just like its calibration.' : '–'}</div>`;
     const alertsOn = w.any ? '<b>anything</b> left here'
         : (CORE.length ? `core items` : '') + (extra.length ? `${CORE.length ? ' + ' : ''}<b>${extra.map(esc).join(', ')}</b>` : '')
           || '<b>nothing</b> (reminders off)';
     let notice = '';
     if (!cam.online) {
-        notice = `<div class="notice bad"><span>⚪</span><div class="grow">Offline since <span data-ago="${cam.last_seen || 0}"></span>. Showing the last thing it saw; it won't send reminders until it's back.</div></div>`;
+        notice = `<div class="notice bad"><div class="grow">Offline since <span data-ago="${cam.last_seen || 0}"></span>. Showing the last thing it saw; it won't send reminders until it's back.</div></div>`;
     } else if (!z.calibrated) {
-        notice = `<div class="notice warn"><span>⚠️</span><div class="grow">Not calibrated yet: clear the surface, then calibrate.</div>
+        notice = `<div class="notice warn"><div class="grow">Not calibrated yet: clear the surface, then calibrate.</div>
                   <button class="btn" onclick="calibrate(${z.id})">Calibrate</button></div>`;
     } else if (z.calib_stale) {
-        notice = `<div class="notice warn"><span>⚠️</span><div class="grow">The camera seems to have moved: the view is ${Math.round(z.calib_diff * 100)}% different from its calibration. Clear the surface and recalibrate.</div>
+        notice = `<div class="notice warn"><div class="grow">The camera seems to have moved: the view is ${Math.round(z.calib_diff * 100)}% different from its calibration. Clear the surface and recalibrate.</div>
                   <button class="btn" onclick="openEditor(${cam.id})">Fix</button></div>`;
     }
     return `
@@ -122,7 +122,7 @@ function cardBody(cam) {
             <span class="dot ${cam.online ? 'on' : 'off'}">${cam.online ? 'Live' : 'Offline'}</span>
         </div>
         <div><div class="label">On it now</div>${chips}</div>
-        <div class="alerts-line">🔔 Reminds you about ${alertsOn}</div>
+        <div class="alerts-line">Reminds you about ${alertsOn}</div>
         ${notice}
         <div class="cam-actions">
             <button class="btn" onclick="openEditor(${cam.id})">Edit</button>
@@ -179,8 +179,8 @@ async function refreshFeed() {
         const evs = (await api('/api/events?limit=60')).filter(e => !describe(e).noise).slice(0, 18);
         document.getElementById('feed').innerHTML = evs.length ? evs.map(e => {
             const d = describe(e);
-            return `<div class="ev"><div class="ico ${d.tone}">${d.ico}</div>
-                <div class="txt">${d.text}<small><span data-ago="${e.ts}"></span>${d.sub ? ' · ' + d.sub : ''}${e.notified ? ' · <span class="sent">📲 sent to phone</span>' : ''}</small></div>
+            return `<div class="ev"><div class="ico ${d.tone}"></div>
+                <div class="txt">${d.text}<small><span data-ago="${e.ts}"></span>${d.sub ? ' · ' + d.sub : ''}${e.notified ? ' · <span class="sent">sent to phone</span>' : ''}</small></div>
                 ${e.frame_url ? `<a href="${e.frame_url}" target="_blank"><img class="thumb" src="${e.frame_url}" loading="lazy" alt=""></a>` : '<span></span>'}</div>`;
         }).join('') : '<p class="empty">Nothing yet. Put something in front of a camera.</p>';
         tickAgo();
@@ -218,9 +218,9 @@ function renderEditor() {
     pick.innerHTML = names.map(n => `<button class="${ed.items.has(n) ? 'on' : ''}" data-n="${esc(n)}">${esc(n)}</button>`).join('');
     const c = document.getElementById('edCalib');
     c.className = 'calib-state ' + (z.calibrated && !z.calib_stale ? 'ok' : 'warn');
-    c.textContent = !z.calibrated ? '⚠ Not calibrated: the next still picture becomes the empty background.'
-        : z.calib_stale ? `⚠ The camera seems to have moved (the view is ${Math.round(z.calib_diff * 100)}% different from the calibration): clear the surface, then recalibrate.`
-        : '✓ Calibrated on the empty surface.';
+    c.textContent = !z.calibrated ? 'Not calibrated: the next still picture becomes the empty background.'
+        : z.calib_stale ? `The camera seems to have moved (the view is ${Math.round(z.calib_diff * 100)}% different from the calibration): clear the surface, then recalibrate.`
+        : 'Calibrated on the empty surface.';
 }
 function toggleAny() { ed.any = !ed.any; renderEditor(); }
 document.getElementById('edPick').addEventListener('click', e => {

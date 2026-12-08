@@ -27,20 +27,20 @@ setInterval(tickAgo, 1000);
 function describe(e) {
     const d = e.details || {}, where = e.where ? esc(cap(e.where)) : 'a camera', item = esc(e.item || '');
     switch (e.type) {
-        case 'item_added':     return {ico: '＋', tone: 'info', text: `<b>${cap(item)}</b> appeared on ${where}`};
-        case 'item_removed':   return {ico: '－', tone: '', text: `<b>${cap(item)}</b> ${/[^s]s$/.test(e.item || '') ? 'were' : 'was'} taken from ${where}`};
-        case 'forgotten_item': return {ico: '⚠️', tone: 'warn', text: `You left your <b>${item}</b> on ${where}`};
-        case 'departure':      return {ico: '🚪', tone: 'bad', text: '<b>You left home</b>',
+        case 'item_added':     return {tone: 'info', text: `<b>${cap(item)}</b> appeared on ${where}`};
+        case 'item_removed':   return {tone: '', text: `<b>${cap(item)}</b> ${/[^s]s$/.test(e.item || '') ? 'were' : 'was'} taken from ${where}`};
+        case 'forgotten_item': return {tone: 'warn', text: `You left your <b>${item}</b> on ${where}`};
+        case 'departure':      return {tone: 'bad', text: '<b>You left home</b>',
                                        sub: d.reason === 'location' ? `${esc(d.who || 'Phone')} was ${fmtDist(d.distance_m)} from home`
                                           : d.reason === 'manual' ? 'Set away by hand' : 'Nobody seen on camera'};
-        case 'home':           return {ico: '🏠', tone: 'good', text: '<b>Back home</b>',
+        case 'home':           return {tone: 'good', text: '<b>Back home</b>',
                                        sub: d.reason === 'location' ? 'Phone came back within range' : 'Set home by hand'};
-        case 'intrusion':      return {ico: '🚨', tone: 'bad', text: `<b>${d.person_conf ? 'Someone' : 'Movement'}</b> at ${where} while you were away`};
-        case 'battery_low':    return {ico: '🔋', tone: 'warn', text: '<b>Laptop battery low</b>'};
-        case 'unplugged':      return {ico: '🔌', tone: 'warn', text: '<b>Laptop unplugged</b> while away'};
-        case 'person_entered': return {ico: '👤', tone: '', text: `Someone at ${where}`, noise: true};
-        case 'person_left':    return {ico: '👤', tone: '', text: 'Nobody on camera', noise: true};
-        default:               return {ico: '•', tone: '', text: esc(e.type.replace(/_/g, ' '))};
+        case 'intrusion':      return {tone: 'bad', text: `<b>${d.person_conf ? 'Someone' : 'Movement'}</b> at ${where} while you were away`};
+        case 'battery_low':    return {tone: 'warn', text: '<b>Laptop battery low</b>'};
+        case 'unplugged':      return {tone: 'warn', text: '<b>Laptop unplugged</b> while away'};
+        case 'person_entered': return {tone: '', text: `Someone at ${where}`, noise: true};
+        case 'person_left':    return {tone: '', text: 'Nobody on camera', noise: true};
+        default:               return {tone: '', text: esc(e.type.replace(/_/g, ' '))};
     }
 }
 
@@ -56,13 +56,13 @@ function renderStatus(away, p) {
     if (away && p.alerts_armed_in_s != null) {
         chip.className = 'chip-state arming'; chip.textContent = `Away · alerts in ${Math.ceil(p.alerts_armed_in_s)} s`;
     } else if (away) {
-        chip.className = 'chip-state away'; chip.textContent = '🔒 Away · watching';
+        chip.className = 'chip-state away'; chip.textContent = 'Away · watching';
     } else {
-        chip.className = 'chip-state home'; chip.textContent = '🏠 Home';
+        chip.className = 'chip-state home'; chip.textContent = 'Home';
     }
-    where.innerHTML = people ? `📍 ${people}<small>from Telegram live location</small>`
-        : loc.home_set ? '📍 Location not shared<small>Share live location with the bot</small>'
-        : '📍 Home not set<small>Send /sethome to the bot</small>';
+    where.innerHTML = people ? `${people}<small>from Telegram live location</small>`
+        : loc.home_set ? 'Location not shared<small>Share live location with the bot</small>'
+        : 'Home not set<small>Send /sethome to the bot</small>';
     btn.textContent = away ? "I'm back" : "I'm leaving";
     btn.className = away ? 'btn' : 'btn primary';
 }

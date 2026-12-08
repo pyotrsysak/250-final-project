@@ -122,5 +122,5 @@ if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if not enabled():
         sys.exit("Set TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_IDS in .env first.")
-    _deliver({"text": " ".join(sys.argv[1:]) or "🔔 Test alert from the home monitor",
+    _deliver({"text": " ".join(sys.argv[1:]) or "Test alert from the home monitor",
               "photo": None, "event_id": None, "t_origin": time.time()})

@@ -106,8 +106,8 @@ main { max-width: 1400px; margin: 0 auto; padding: 24px 28px 60px; }
 .feed-list { max-height: calc(100vh - 160px); overflow: auto; padding: 0 8px 8px; }
 .ev { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 8px; border-radius: 10px; }
 .ev:hover { background: var(--surface-2); }
-.ev .ico { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-size: 14px; background: var(--surface-2); }
-.ev .ico.good { background: var(--good-soft); } .ev .ico.bad { background: var(--bad-soft); } .ev .ico.warn { background: var(--warn-soft); } .ev .ico.info { background: var(--accent-soft); }
+.ev .ico { width: 10px; height: 10px; border-radius: 50%; justify-self: center; background: var(--border-strong); }
+.ev .ico.good { background: var(--good); } .ev .ico.bad { background: var(--bad); } .ev .ico.warn { background: var(--warn); } .ev .ico.info { background: var(--accent); }
 .ev .txt { font-size: 13px; min-width: 0; }
 .ev .txt b { font-weight: 600; }
 .ev .txt small { display: block; color: var(--text-3); font-size: 12px; }
@@ -161,8 +161,8 @@ main { max-width: 1400px; margin: 0 auto; padding: 24px 28px 60px; }
 .row { display: grid; grid-template-columns: 76px 34px minmax(0, 1fr) auto 92px; gap: 14px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--border); }
 .row:first-child { border-top: 0; }
 .row .time { color: var(--text-2); font-variant-numeric: tabular-nums; font-size: 13px; }
-.row .ico { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; background: var(--surface-2); }
-.row .ico.good { background: var(--good-soft); } .row .ico.bad { background: var(--bad-soft); } .row .ico.warn { background: var(--warn-soft); } .row .ico.info { background: var(--accent-soft); }
+.row .ico { width: 10px; height: 10px; border-radius: 50%; justify-self: center; background: var(--border-strong); }
+.row .ico.good { background: var(--good); } .row .ico.bad { background: var(--bad); } .row .ico.warn { background: var(--warn); } .row .ico.info { background: var(--accent); }
 .row .txt b { font-weight: 600; }
 .row .txt small { display: block; color: var(--text-3); font-size: 12px; }
 .row img { width: 92px; height: 69px; object-fit: cover; border-radius: 8px; cursor: zoom-in; background: var(--surface-2); }

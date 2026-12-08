@@ -80,7 +80,7 @@ def run_trial(zone, action, item):
         ev = item_events(zone["id"], t0 - 1)
         _, items = state(zone["id"])
         ok = not ev
-        print(" ✓ no false alarm" if ok else f" ✗ spurious: {[(e['type'], e['item']) for e in ev]}")
+        print(" ok: no false alarm" if ok else f" wrong, it reported: {[(e['type'], e['item']) for e in ev]}")
         return {"correct": int(ok), "latency_s": None, "detected": items,
                 "spurious": [f"{e['type']}:{e['item']}" for e in ev]}
 
@@ -100,7 +100,7 @@ def run_trial(zone, action, item):
     _, items = state(zone["id"])
     ok = matches(items)
     other = [e for e in item_events(zone["id"], t0 - 1) if normalize_item(e["item"]) != want]
-    print(f" {'✓' if ok else '✗'} system now lists: {items or 'nothing'}"
+    print(f" {'ok' if ok else 'wrong'}: system now lists: {items or 'nothing'}"
           + (f" (also logged: {[(e['type'], e['item']) for e in other]})" if other else ""))
     return {"correct": int(ok), "latency_s": round(latency, 2) if (ok and latency is not None) else None,
             "detected": items, "spurious": [f"{e['type']}:{e['item']}" for e in other]}

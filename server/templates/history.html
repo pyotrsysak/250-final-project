@@ -5,7 +5,7 @@
 <div class="page-head">
     <div>
         <h1>History</h1>
-        <p>Everything the system noticed, newest first. Items marked <span class="sentb" style="font-size:11px">📲 sent</span> were pushed to your phone.</p>
+        <p>Everything the system noticed, newest first. Items marked <span class="sentb" style="font-size:11px">sent</span> were pushed to your phone.</p>
     </div>
 </div>
 
@@ -57,9 +57,9 @@ function row(e) {
     const t = new Date(e.ts * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
     return `<div class="row">
         <span class="time" title="${esc(new Date(e.ts * 1000).toLocaleString())}">${t}</span>
-        <span class="ico ${x.tone}">${x.ico}</span>
+        <span class="ico ${x.tone}"></span>
         <span class="txt">${x.text}<small>${esc(sub)}</small></span>
-        <span class="sentcol">${e.notified ? '<span class="sentb" title="Pushed to Telegram">📲 sent</span>' : ''}</span>
+        <span class="sentcol">${e.notified ? '<span class="sentb" title="Pushed to Telegram">sent</span>' : ''}</span>
         ${e.frame_url ? `<img src="${e.frame_url}" loading="lazy" alt="photo" data-full="${e.frame_url}">` : '<span></span>'}
     </div>`;
 }

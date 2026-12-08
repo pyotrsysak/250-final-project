@@ -22,24 +22,24 @@ log = logging.getLogger(__name__)
 SNAP_TIMEOUT_S = 8          # how long /snap waits for the camera to send + YOLO to process
 CAM_NAMES = {1: "cam1", 2: "cam2", 3: "cam3"}
 
-HELP = """Did I Forget It? 🏠
+HELP = """Did I Forget It?
 
-/status — cameras, away mode, battery
-/snap [camera] — fresh photo (e.g. /snap 2, /snap desk, or /snap for all)
-/where <item> — where is it / where was it last seen?
-/history <item> — recent events for an item
-/sethome — set home (then send your location)
-/away, /home — toggle away mode by hand
-/battery — laptop battery
-/recalibrate — re-learn the empty background (clear the surfaces first!)
-/testalert — send a test push alert
+/status: cameras, away mode, battery
+/snap [camera]: new photo (like /snap 2, /snap desk, or /snap for all)
+/where <item>: where it is, or where it was last seen
+/history <item>: recent events for an item
+/sethome: set home (then send your location)
+/away, /home: switch away mode by hand
+/battery: laptop battery
+/recalibrate: re-learn the empty surfaces (clear them first)
+/testalert: send a test alert
 
-💬 Or just ask: "where are my keys?", "is my calculator on the desk?",
+Or just ask: "where are my keys?", "is my calculator on the desk?",
 "did I take my wallet?", "what's on the desk?"
 
-📍 Automatic departure: share your Live Location with me once
-(📎 → Location → Share My Live Location → until I turn it off).
-When you leave home I check what you left behind and remind you; I don't message you about where you are."""
+To get reminders automatically, share your live location with me once
+(paperclip, then Location, then Share My Live Location, until I turn it off).
+When you leave home I check what you left behind and remind you. I don't message you about where you are."""
 
 
 # ------------------------------------------------------------------ helpers
@@ -62,7 +62,7 @@ def guarded(fn):
             await fn(update, context)
         except Exception as e:
             log.exception(f"[bot] /{fn.__name__} failed: {e}")
-            await update.effective_message.reply_text(f"⚠️ Something broke: {e}")
+            await update.effective_message.reply_text(f"Something broke: {e}")
     wrapper.__name__ = fn.__name__
     return wrapper
 
@@ -144,25 +144,25 @@ async def cmd_status(update, context):
     cams = db.execute("SELECT * FROM cameras ORDER BY id").fetchall()
     db.close()
     st = rules.status()
-    lines = [f"Away mode: {'ON 🔒' if st['away'] else 'OFF 🏠'}"]
+    lines = [f"Away mode: {'ON' if st['away'] else 'OFF'}"]
     if not st["away"] and st["departure_in_s"] is not None:
-        lines.append(f"👀 Nobody on camera — departure in {st['departure_in_s']:.0f}s")
+        lines.append(f"Nobody on camera, departure in {st['departure_in_s']:.0f}s")
     loc = st.get("location") or {}
     if not loc.get("home_set"):
-        lines.append("📍 Home not set: /sethome")
+        lines.append("Home not set: /sethome")
     elif not loc.get("people"):
-        lines.append("📍 Nobody is sharing their live location with me yet")
+        lines.append("Nobody is sharing their live location with me yet")
     for p in loc.get("people", []):
-        lines.append(f"📍 {p['name']}: {'home' if p['inside'] else 'away'}, {_dist(p['dist_m'])} from home "
+        lines.append(f"{p['name']}: {'home' if p['inside'] else 'away'}, {_dist(p['dist_m'])} from home "
                      f"({'live' if p['live'] else 'last'} fix {_ago(time.time() - p['age_s'])})")
     for c in cams:
         online = c["last_seen"] and time.time() - c["last_seen"] < 30
         saved = f", {100 - 100 * c['sent'] // c['captured']}% frames filtered" if c["captured"] else ""
-        lines.append(f"{'🟢' if online else '🔴'} {c['name']}: seen {_ago(c['last_seen'])}, "
+        lines.append(f"{c['name']}: {'online' if online else 'offline'}, seen {_ago(c['last_seen'])}, "
                      f"RSSI {c['rssi'] if c['rssi'] is not None else '?'}{saved}")
     batt = psutil.sensors_battery()
     if batt:
-        lines.append(f"🔋 Laptop {batt.percent:.0f}% {'(charging)' if batt.power_plugged else '(on battery)'}")
+        lines.append(f"Laptop {batt.percent:.0f}% {'(charging)' if batt.power_plugged else '(on battery)'}")
     lines.append(f"YOLO queue: {pipeline.queue_depth()}")
     await update.message.reply_text("\n".join(lines))
 
@@ -198,13 +198,13 @@ async def cmd_snap(update, context):
                 return
             dets = json.loads(row["yolo_json"] or "{}").get("detections", [])
             path, ts = row["path"], row["ts"]
-            note = f"\n⚠️ camera didn't answer in {SNAP_TIMEOUT_S}s — this is the latest frame"
+            note = f"\nThe camera didn't answer in {SNAP_TIMEOUT_S}s, so this is the latest frame"
         sees = ", ".join(sorted({d["class"] for d in dets})) or "nothing YOLO recognizes"
         photo = annotate(path, dets, _zones_for(cam_id, preset), crop_zone=zone,
                          highlight_zone_id=zone["id"] if zone else None)
         title = f"{CAM_NAMES[cam_id]}" + (f" · {zone['name']}" if zone else "")
         await update.message.reply_photo(
-            photo, caption=f"📸 {title} — {time.strftime('%H:%M:%S', time.localtime(ts))} "
+            photo, caption=f"{title}, {time.strftime('%H:%M:%S', time.localtime(ts))} "
                            f"({_ago(ts)})\nSees: {sees}{note}")
         if f:
             from server.db import record_metric
@@ -251,7 +251,7 @@ async def cmd_away(update, context):
     from server import rules
     rules.set_away(True)
     await update.message.reply_text(
-        f"Away mode ON 🔒 Checking your cameras for anything you left…\n"
+        f"Away mode ON. Checking your cameras for anything you left...\n"
         f"Intrusion alerts arm in {rules.MANUAL_AWAY_GRACE_S:.0f}s (time to walk out).")
 
 
@@ -259,7 +259,7 @@ async def cmd_away(update, context):
 async def cmd_home(update, context):
     from server import rules
     rules.set_away(False)
-    await update.message.reply_text("Welcome home! Away mode OFF 🏠")
+    await update.message.reply_text("Welcome home! Away mode OFF.")
 
 
 def _dist(m):
@@ -270,7 +270,7 @@ def _dist(m):
 async def cmd_sethome(update, context):
     context.user_data["await_home"] = True
     await update.message.reply_text(
-        "Send me your current location while you're at home:\n📎 → Location → Send My Current Location")
+        "Send me your current location while you're at home:\npaperclip, then Location, then Send My Current Location")
 
 
 @guarded
@@ -286,8 +286,8 @@ async def on_location(update, context):
     if context.user_data.pop("await_home", False):
         location.set_home(loc.latitude, loc.longitude)
         acc = f" (±{loc.horizontal_accuracy:.0f} m)" if loc.horizontal_accuracy else ""
-        await say(f"🏠 Home set{acc}. Now share your Live Location with me "
-                  f"(📎 → Location → Share My Live Location → until I turn it off) "
+        await say(f"Home set{acc}. Now share your live location with me "
+                  f"(paperclip, then Location, then Share My Live Location, until I turn it off) "
                   f"and I'll notice when you leave.")
         return
 
@@ -307,7 +307,7 @@ async def cmd_battery(update, context):
     batt = psutil.sensors_battery()
     if batt:
         await update.message.reply_text(
-            f"🔋 {batt.percent:.0f}%, {'charging' if batt.power_plugged else 'on battery'}")
+            f"Laptop battery: {batt.percent:.0f}%, {'charging' if batt.power_plugged else 'on battery'}")
     else:
         await update.message.reply_text("Battery info not available.")
 
@@ -318,7 +318,7 @@ async def cmd_recalibrate(update, context):
     n = zones.recalibrate()
     for cam_id in CAM_NAMES:
         mqtt_bridge.send_cam_command(cam_id, {"recalibrate": True})
-    await update.message.reply_text(f"♻️ Recalibrating {n} camera(s). "
+    await update.message.reply_text(f"Recalibrating {n} camera(s). "
                                     f"Each camera's next still frame becomes its empty background: anything that shows up later gets flagged.")
 
 
@@ -331,7 +331,7 @@ async def cmd_testalert(update, context):
         r = _latest_frame_row(cam_id)
         if r and (row is None or r["ts"] > row["ts"]):
             row = r
-    notify.send_alert("🔔 Test alert — push path works. (This is what a forgotten-item alert looks like.)",
+    notify.send_alert("Test alert: push notifications are working.",
                       photo=row["path"] if row else None)
     await update.message.reply_text("Queued a test alert to everyone on the allowlist.")
 
@@ -477,7 +477,7 @@ async def _answer_item(update, intent, item, cam):
     # where / is_on: answer from the log when it lists the item…
     if here_live:
         for h in here_live:
-            text = (f"✅ Yes, your {item} {_is(item)} on {P(h['name'])}" if intent == "is_on" else f"📍 Your {item} {_is(item)} on {P(h['name'])}")
+            text = (f"Yes, your {item} {_is(item)} on {P(h['name'])}" if intent == "is_on" else f"Your {item} {_is(item)} on {P(h['name'])}")
             await _send(update, f"{text} (there since {_when(h['since'])}).", _now_photo(h))
         return
 
@@ -491,27 +491,27 @@ async def _answer_item(update, intent, item, cam):
     if found:
         for c, path, r in found:
             where = f" ({r['where']})" if r["where"] else ""
-            await _send(update, f"✅ Yes, I just took a fresh look: your {item} {_is(item)} on {P(c['name'])}{where}.", path)
+            await _send(update, f"Yes, I just took a fresh look: your {item} {_is(item)} on {P(c['name'])}{where}.", path)
         return
 
     lines, photo = [], None
     looked = [c for c, path, r in looks if r is not None]
     if cam and not cam["online"]:
-        lines.append(f"⚠️ The camera on {P(cam['name'])} is offline (last heard {_when(cam['last_seen'])}), so I can't look now.")
+        lines.append(f"The camera on {P(cam['name'])} is offline (last heard {_when(cam['last_seen'])}), so I can't look now.")
     elif cam:
-        lines.append(f"❌ No, your {item} {_is_not(item)} on {P(cam['name'])}.")
+        lines.append(f"No, your {item} {_is_not(item)} on {P(cam['name'])}.")
         photo = next((path for c, path, r in looks if path), None)
     elif looked:
-        lines.append(f"❌ Your {item} {_is_not(item)} on any camera.")
+        lines.append(f"Your {item} {_is_not(item)} on any camera.")
         photo = next((path for c, path, r in looks if path), None)
     else:
-        lines.append(f"❌ Your {item} isn't on any camera I can see right now (no camera answered).")
+        lines.append(f"Your {item} isn't on any camera I can see right now (no camera answered).")
     for h in here:                                     # listed on the asked camera, but it's offline
-        lines.append(f"📍 {'They were' if _plural(item) else 'It was'} on {P(h['name'])} when that camera went offline ({_when(h['last_seen'])}).")
+        lines.append(f"{'They were' if _plural(item) else 'It was'} on {P(h['name'])} when that camera went offline ({_when(h['last_seen'])}).")
         photo = photo or h["frame_path"]
     elsewhere = [h for h in st["here"] if h not in here]
     for h in elsewhere:                                # asked about the desk, but it's on another camera
-        lines.append(f"📍 But {'they are' if _plural(item) else 'it is'} on {P(h['name'])} (since {_when(h['since'])}"
+        lines.append(f"But {'they are' if _plural(item) else 'it is'} on {P(h['name'])} (since {_when(h['since'])}"
                      + ("" if h["online"] else ", camera offline now") + ").")
         photo = photo or _now_photo(h)
     if not here and not elsewhere:
@@ -537,10 +537,10 @@ async def _answer_what_on(update, cam, cams):
     for c in ([cam] if cam else cams):
         if not c["online"] and not cam:
             continue                                   # "what did I leave behind?" → live cameras only
-        names = [("🔔 " if i in core else "") + i for i in c["items"]]
+        names = [i + (" (core item)" if i in core else "") for i in c["items"]]
         text = (f"On {P(c['name'])} now: {', '.join(names)}." if names else f"Nothing on {P(c['name'])} right now.")
         if not c["online"]:
-            text += f"\n⚠️ Camera offline: this is from {_when(c['state_ts'])}."
+            text += f"\nCamera offline: this is from {_when(c['state_ts'])}."
         await _send(update, text, _now_photo(c))
     if not cam and not any(c["online"] for c in cams):
         await update.message.reply_text("No camera is online right now.")
