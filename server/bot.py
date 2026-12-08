@@ -503,11 +503,7 @@ async def _answer_item(update, intent, item, cam):
         photo = next((path for c, path, r in looks if path), None)
     elif looked:
         lines.append(f"❌ Your {item} {_is_not(item)} on any camera.")
-        # Photo: a fresh one of where it was last seen (the spot now, without it). Not the old photo with
-        # the item still in it, which looked like a contradiction next to "isn't on any camera".
-        last_where = removed[0]["where_name"] if removed else (st["last_seen"] or {}).get("where_name")
-        photo = next((path for c, path, r in looks if path and c["name"] == last_where), None) \
-            or next((path for c, path, r in looks if path), None)
+        photo = next((path for c, path, r in looks if path), None)
     else:
         lines.append(f"❌ Your {item} isn't on any camera I can see right now (no camera answered).")
     for h in here:                                     # listed on the asked camera, but it's offline
@@ -519,15 +515,18 @@ async def _answer_item(update, intent, item, cam):
                      + ("" if h["online"] else ", camera offline now") + ").")
         photo = photo or _now_photo(h)
     if not here and not elsewhere:
+        # Photo: the last time it was seen (where you left it), not the fresh photo of the spot without it.
+        # The fresh photo is only the fallback when there's no last-seen photo.
         ls = st["last_seen"]
+        pic = " (photo)" if ls and ls["path"] else ""
         if removed:
-            lines.append(f"Last seen on {P(removed[0]['where_name'] or '?')}: taken at {_when(removed[0]['ts'])}.")
+            lines.append(f"Last seen on {P(removed[0]['where_name'] or '?')}{pic}: taken at {_when(removed[0]['ts'])}.")
         elif ls:
-            lines.append(f"Last seen on {P(ls['where_name'])} at {_when(ls['ts'])}.")
+            lines.append(f"Last seen on {P(ls['where_name'])}{pic} at {_when(ls['ts'])}.")
         elif not st["ever_seen"]:
             lines.append(f"I've never seen {_a(item)}{item} on any camera.")
-        if ls:
-            photo = photo or ls["path"]
+        if pic:
+            photo = ls["path"]
     await _send(update, "\n".join(lines), photo)
 
 
