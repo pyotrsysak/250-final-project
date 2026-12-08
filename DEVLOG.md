@@ -336,3 +336,13 @@ Cam 3 wouldn't connect after a reset. Same cause as Dec 6: the hotspot was on ch
 ## [server] Dashboard down to Home + History (Dec 7, 2026, ~4:45 PM)
 
 Removed the **Items** and **Stats** pages. Items repeated what History already shows (what came and went, with photos), and Telegram answers "where is my X" anyway; Stats was a page of numbers nobody uses day to day. The write-up numbers still come from `tools/metrics_report.py` (same metrics, events and trials tables). Removed with them: `/api/items*`, `/api/metrics`, their CSS and helper code; `/items`, `/stats` and `/metrics` redirect to History / Home so old links still work. The item lookups behind Telegram questions (`server/items.py`) stay.
+
+## [server] Video-demo run: "no AirPods reminder?" + old photos in answers (Dec 7, 2026, ~4:55 PM)
+
+**Scenario filmed:** leaving for the gym with wallet, keys and ID card, forgetting the AirPods case (on the Desk, cam 3). It felt like no reminder came. **The reminder was sent**: departure at 4:44:24 PM (location, 64 m), "📸 You left your airpods case on the Desk!" 0.9 s later, marked delivered. A "laptop battery low" alert arrived 7 s after it and pushed it up the chat, so it was missed. For the video: keep the laptop plugged in.
+
+Two real problems found while checking:
+1. **Reminder photo was 1.5 h old.** It used the zone's clean baseline, which only moves when the zone's items change; nothing on the Desk had changed since 3:19 PM. Now it uses the camera's latest frame with nobody in it from the last 30 s (cameras send one every few seconds while running), falling back to the baseline. Same for photos on log answers ("yes, your X is on the desk", "what's on the kitchen table").
+2. **Contradictory "no" photo.** "Where's my wallet?" correctly answered "I don't see your wallet", but attached the last-seen photo with the wallet still in it. Now a "no" attaches the fresh photo just taken of the place it was last seen (empty now), and the old photo is only used when no camera answered.
+
+**Wording:** "fresh look" is now only said when it finds the item ("✅ Yes, I just took a fresh look: …"). A "no" is just "❌ Your wallet isn't on any camera." + "Last seen on … taken at …"; the interim "🔎 Taking a fresh look…" message is gone (Telegram's "sending photo…" indicator covers the few seconds). Checked with the fake-Telegram harness and real Claude (wallet → no + current empty Coffee Table photo; AirPods on Desk → yes + current Desk photo); all scratchpad suites pass.

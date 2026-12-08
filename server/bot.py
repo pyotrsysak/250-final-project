@@ -106,6 +106,19 @@ def _zones_for(cam_id, preset):
     return [dict(r) for r in rows]
 
 
+def _now_photo(c):
+    """Photo for a camera view in an answer: what it sees right now (latest frame with nobody in it,
+    from the last 30 s), else the frame its item list came from (older, but it shows the items)."""
+    if c.get("online"):
+        db = _db()
+        row = db.execute("SELECT path FROM frames WHERE cam_id=? AND preset IS ? AND person_present=0 AND ts > ? "
+                         "ORDER BY id DESC LIMIT 1", (c["cam_id"], c["preset"], time.time() - 30)).fetchone()
+        db.close()
+        if row:
+            return row["path"]
+    return c["frame_path"]
+
+
 def _latest_frame_row(cam_id, preset=None):
     db = _db()
     if preset is None:
@@ -356,6 +369,10 @@ def _is(item):
     return "are" if _plural(item) else "is"
 
 
+def _is_not(item):
+    return "aren't" if _plural(item) else "isn't"
+
+
 def _was(item):
     return "were" if _plural(item) else "was"
 
@@ -433,7 +450,7 @@ async def _answer_item(update, intent, item, cam):
     if intent == "taken":
         if here_live:
             h = here_live[0]
-            await _send(update, f"No, your {item} {_is(item)} still on {P(h['name'])} (there since {_when(h['since'])}).", h["frame_path"])
+            await _send(update, f"No, your {item} {_is(item)} still on {P(h['name'])} (there since {_when(h['since'])}).", _now_photo(h))
         elif removed:
             r = removed[0]
             before = "; ".join(f"{_when(x['ts'])} from {P(x['where_name'] or '?')}" for x in removed[1:])
@@ -452,7 +469,7 @@ async def _answer_item(update, intent, item, cam):
             still = (f" {'They are' if _plural(item) else 'It is'} still there." if any(h["name"] == a["where_name"] for h in here_live) else "")
             await _send(update, f"Your {item} {_was(item)} put on {P(a['where_name'] or '?')} at {_when(a['ts'])}.{still}"
                         + (f"\nBefore that: {more}." if more else ""),
-                        here_live[0]["frame_path"] if here_live else None)
+                        _now_photo(here_live[0]) if here_live else None)
         else:
             await _send(update, f"I've never seen {_a(item)}{item} put down on any camera.")
         return
@@ -461,22 +478,20 @@ async def _answer_item(update, intent, item, cam):
     if here_live:
         for h in here_live:
             text = (f"✅ Yes, your {item} {_is(item)} on {P(h['name'])}" if intent == "is_on" else f"📍 Your {item} {_is(item)} on {P(h['name'])}")
-            await _send(update, f"{text} (there since {_when(h['since'])}).", h["frame_path"])
+            await _send(update, f"{text} (there since {_when(h['since'])}).", _now_photo(h))
         return
 
     # …otherwise take a fresh look before saying "no" (it may have been named differently, or missed)
     targets = [c for c in ([cam] if cam else cams) if c["online"]]
     looks = []
-    if targets:
-        await update.message.reply_text(f"🔎 My log doesn't show your {item} on {P(cam['name']) if cam else 'any camera'} right now. "
-                                        f"Taking a fresh look…")
+    if targets:   # no "taking a look…" message: "fresh look" is only said when it finds the item
         await update.message.reply_chat_action("upload_photo")
         looks = await _fresh_looks(item, targets)
     found = [(c, path, r) for c, path, r in looks if r and r["present"]]
     if found:
         for c, path, r in found:
             where = f" ({r['where']})" if r["where"] else ""
-            await _send(update, f"✅ Yes, just checked: your {item} {_is(item)} on {P(c['name'])}{where}.", path)
+            await _send(update, f"✅ Yes, I just took a fresh look: your {item} {_is(item)} on {P(c['name'])}{where}.", path)
         return
 
     lines, photo = [], None
@@ -484,10 +499,15 @@ async def _answer_item(update, intent, item, cam):
     if cam and not cam["online"]:
         lines.append(f"⚠️ The camera on {P(cam['name'])} is offline (last heard {_when(cam['last_seen'])}), so I can't look now.")
     elif cam:
-        lines.append(f"❌ No, I don't see your {item} on {P(cam['name'])} (just took a fresh look).")
+        lines.append(f"❌ No, your {item} {_is_not(item)} on {P(cam['name'])}.")
         photo = next((path for c, path, r in looks if path), None)
     elif looked:
-        lines.append(f"❌ I don't see your {item} on any camera (just checked {', '.join(P(c['name']) for c in looked)}).")
+        lines.append(f"❌ Your {item} {_is_not(item)} on any camera.")
+        # Photo: a fresh one of where it was last seen (the spot now, without it). Not the old photo with
+        # the item still in it, which looked like a contradiction next to "isn't on any camera".
+        last_where = removed[0]["where_name"] if removed else (st["last_seen"] or {}).get("where_name")
+        photo = next((path for c, path, r in looks if path and c["name"] == last_where), None) \
+            or next((path for c, path, r in looks if path), None)
     else:
         lines.append(f"❌ Your {item} isn't on any camera I can see right now (no camera answered).")
     for h in here:                                     # listed on the asked camera, but it's offline
@@ -497,7 +517,7 @@ async def _answer_item(update, intent, item, cam):
     for h in elsewhere:                                # asked about the desk, but it's on another camera
         lines.append(f"📍 But {'they are' if _plural(item) else 'it is'} on {P(h['name'])} (since {_when(h['since'])}"
                      + ("" if h["online"] else ", camera offline now") + ").")
-        photo = photo or h["frame_path"]
+        photo = photo or _now_photo(h)
     if not here and not elsewhere:
         ls = st["last_seen"]
         if removed:
@@ -522,7 +542,7 @@ async def _answer_what_on(update, cam, cams):
         text = (f"On {P(c['name'])} now: {', '.join(names)}." if names else f"Nothing on {P(c['name'])} right now.")
         if not c["online"]:
             text += f"\n⚠️ Camera offline: this is from {_when(c['state_ts'])}."
-        await _send(update, text, c["frame_path"])
+        await _send(update, text, _now_photo(c))
     if not cam and not any(c["online"] for c in cams):
         await update.message.reply_text("No camera is online right now.")
 

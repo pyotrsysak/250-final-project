@@ -297,9 +297,13 @@ def check_forgotten_items(t0=None):
             _trip_reminded.update((zone['id'], i) for i in left)
         if not left:
             continue
-        # Photo: the zone's latest clean view (its baseline), cropped to the zone
-        frame = db.execute("SELECT f.id, f.path FROM baselines b JOIN frames f ON f.id=b.frame_id "
-                           "WHERE b.zone_id=?", (zone['id'],)).fetchone() \
+        # Photo: what the camera sees right now (its latest frame with nobody in it), cropped to the zone.
+        # Fall back to the zone's clean baseline, which can be hours old when nothing changed there.
+        frame = db.execute("SELECT id, path FROM frames WHERE cam_id=? AND preset IS ? AND person_present=0 "
+                           "AND ts > ? ORDER BY id DESC LIMIT 1",
+                           (zone['cam_id'], zone['preset'], time.time() - ONLINE_WINDOW_S)).fetchone() \
+            or db.execute("SELECT f.id, f.path FROM baselines b JOIN frames f ON f.id=b.frame_id "
+                          "WHERE b.zone_id=?", (zone['id'],)).fetchone() \
             or db.execute("SELECT id, path FROM frames WHERE id=?", (state['frame_id'],)).fetchone()
         event_ids = []
         for item in left:
