@@ -39,7 +39,7 @@ HELP = """Did I Forget It? 🏠
 
 📍 Automatic departure: share your Live Location with me once
 (📎 → Location → Share My Live Location → until I turn it off).
-When you go 150 m from home I check what you left behind; when you're back, away mode turns off."""
+When you leave home I check what you left behind and remind you; I don't message you about where you are."""
 
 
 # ------------------------------------------------------------------ helpers
@@ -284,16 +284,8 @@ async def on_location(update, context):
                                        accuracy=loc.horizontal_accuracy, live_until=live_until)
     if event == "no_home":
         await say("I don't know where home is yet: send /sethome first.")
-    elif event == "left":
-        await say(f"👋 You left home ({_dist(dist)} away). Away mode ON: checking what you left behind…")
-    elif event == "arrived":
-        await say("🏠 Welcome home! Away mode OFF.")
-    elif event == "first":
-        where = "at home" if dist <= location.HOME_RADIUS_M else f"{_dist(dist)} from home"
-        await say(f"📍 Got your {'live ' if live_until else ''}location: you're {where}. "
-                  + ("I'll notice when you leave." if live_until else
-                     "Share your Live Location so I can tell when you leave."))
-    # every other live update: silent
+    # Everything else is silent on purpose: this app is about your stuff, not your whereabouts. Leaving only
+    # shows up as the forgotten-item reminder (if anything was left); /status shows the distance if needed.
 
 
 @guarded
