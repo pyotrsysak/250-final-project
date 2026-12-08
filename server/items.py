@@ -1,7 +1,7 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 """What the system knows about each item: where it is now, when it came and went.
 
-Shared by the Telegram bot (questions like "where are my keys?", /where) and the dashboard's Items page.
+Used by the Telegram bot (questions like "where are my keys?", /where) and the forgotten-item rules.
 The facts come from SQLite only:
   zone_states  what each camera lists right now (its latest row)
   events       item_added / item_removed history (when things were brought into view or taken)
@@ -13,7 +13,6 @@ about them when you leave, on top of that camera's own list (zones.take_with_ite
 """
 
 import json
-import os
 import time
 
 from server.db import get_db
@@ -53,10 +52,6 @@ def reminders_for(take_with, core):
 def place(name):
     """'desk' → 'the desk', 'cam3' → 'cam3' (reads naturally in "on the desk" / "on cam3")."""
     return name if name.lower().startswith("cam") else f"the {name}"
-
-
-def frame_url(path):
-    return f"/frames/{os.path.basename(path)}" if path else None
 
 
 def cameras(db):
@@ -135,54 +130,3 @@ def recent(db, item, etype, n=3):
     rows = db.execute("SELECT e.ts, z.name AS where_name FROM events e LEFT JOIN zones z ON z.id = e.zone_id "
                       "WHERE e.item = ? AND e.type = ? ORDER BY e.ts DESC LIMIT ?", (item, etype, n)).fetchall()
     return [dict(r) for r in rows]
-
-
-# ------------------------------------------------------------------ dashboard: Items page
-def all_items():
-    """One row per item ever seen: where it is now or when it left, and whether it reminds you."""
-    db = get_db()
-    cams = cameras(db)
-    core = get_core(db)
-    rows = db.execute("""SELECT item,
-                MAX(CASE WHEN type = 'item_added' THEN ts END) AS last_added,
-                MAX(CASE WHEN type = 'item_removed' THEN ts END) AS last_removed,
-                SUM(type = 'item_added') AS times_added, SUM(type = 'item_removed') AS times_removed
-            FROM events WHERE item IS NOT NULL AND type IN ('item_added', 'item_removed')
-            GROUP BY item""").fetchall()
-    stats = {r["item"]: dict(r) for r in rows}
-    for c in cams:
-        for i in c["items"]:
-            stats.setdefault(i, {"item": i, "last_added": c["state_ts"], "last_removed": None,
-                                 "times_added": 0, "times_removed": 0})
-    out = []
-    for item, s in stats.items():
-        here = []
-        for c in cams:
-            if item in c["items"]:
-                added = _event(db, item, "item_added", c["zone_id"])
-                here.append({"where": c["name"], "cam_id": c["cam_id"], "online": c["online"],
-                             "since": added["ts"] if added else c["state_ts"], "frame_url": frame_url(c["frame_path"])})
-        # Cameras that name this item in their reminder list (core counts everywhere). A camera set to
-        # "anything" isn't listed here: it would tag every item and say nothing.
-        reminds = [c["name"] for c in cams if item in reminders_for(c["take_with_items"], core)[1]]
-        photo = here[0]["frame_url"] if here else None
-        if not here:
-            lv = _last_visible(db, item)
-            photo = frame_url(lv["path"]) if lv else None
-        out.append({**s, "here": here, "core": item in core, "reminds_on": reminds, "photo": photo,
-                    "last_change": max(filter(None, [s["last_added"], s["last_removed"]]), default=0)})
-    db.close()
-    # On a camera now first (newest arrival first), then everything else by most recent change
-    out.sort(key=lambda r: (not r["here"], -((r["here"][0]["since"] if r["here"] else r["last_change"]) or 0)))
-    return {"items": out, "core": core}
-
-
-def timeline(item, limit=100):
-    db = get_db()
-    rows = db.execute("""SELECT e.id, e.ts, e.type, e.notified, z.name AS where_name, f.path FROM events e
-                         LEFT JOIN zones z ON z.id = e.zone_id LEFT JOIN frames f ON f.id = e.frame_id
-                         WHERE e.item = ? AND e.type IN ('item_added', 'item_removed', 'forgotten_item')
-                         ORDER BY e.ts DESC LIMIT ?""", (normalize_item(item), limit)).fetchall()
-    db.close()
-    return [{**{k: r[k] for k in ("id", "ts", "type", "notified")}, "where": r["where_name"],
-             "frame_url": frame_url(r["path"])} for r in rows]

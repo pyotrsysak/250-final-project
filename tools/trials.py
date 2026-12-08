@@ -1,6 +1,6 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 """Labeled accuracy trials: you do something on a camera's surface, the script checks what the
-system concluded. Results go into the `trials` table (Stats page + tools/metrics_report.py).
+system concluded. Results go into the `trials` table (tools/metrics_report.py).
 
 Each trial is one of:
   add <item>     put the item down anywhere in view          → correct if the system lists it

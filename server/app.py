@@ -146,24 +146,6 @@ def history_page():
     return render_template('history.html', page='history')
 
 
-@app.route('/items')
-def items_page():
-    """Every item the cameras have seen: where it is now, or when it was taken; its timeline."""
-    return render_template('items.html', page='items')
-
-
-@app.route('/api/items')
-def api_items():
-    from server import items
-    return jsonify(items.all_items())
-
-
-@app.route('/api/items/<path:item>/timeline')
-def api_item_timeline(item):
-    from server import items
-    return jsonify(items.timeline(item))
-
-
 @app.route('/api/core_items', methods=['GET', 'PUT'])
 def api_core_items():
     """Core items: every camera reminds you about these when you leave (server/items.py)."""
@@ -174,12 +156,6 @@ def api_core_items():
             return jsonify({"error": "send {\"items\": [...]}"}), 400
         return jsonify({"core": items.set_core(data['items'])})
     return jsonify({"core": items.get_core()})
-
-
-@app.route('/stats')
-def stats_page():
-    """System numbers (bandwidth filtering, Claude/alert latency, accuracy trials): for the write-up."""
-    return render_template('stats.html', page='stats')
 
 
 # Old addresses (bookmarks, the video script) → new pages
@@ -194,8 +170,14 @@ def events_page():
 
 
 @app.route('/metrics')
+@app.route('/stats')
 def metrics_page():
-    return redirect('/stats')
+    return redirect('/')
+
+
+@app.route('/items')
+def items_page():
+    return redirect('/history')
 
 
 @app.route('/api/snap/<int:cam_id>', methods=['POST'])
@@ -204,86 +186,6 @@ def api_snap(cam_id):
     from server import mqtt_bridge
     mqtt_bridge.send_cam_command(cam_id, {"snap": True})
     return jsonify({"ok": True})
-
-
-def _stats(vals):
-    """count / median / p95 / max of a list (median+p95, not mean: one laptop-sleep outlier
-    of 50 minutes would wreck an average)."""
-    if not vals:
-        return {"n": 0, "median": None, "p95": None, "max": None}
-    v = sorted(vals)
-    pick = lambda q: v[min(len(v) - 1, int(round(q * (len(v) - 1))))]
-    return {"n": len(v), "median": round(pick(0.5), 1), "p95": round(pick(0.95), 1), "max": round(v[-1], 1)}
-
-
-@app.route('/api/metrics')
-def api_metrics():
-    """Numbers for the Stats page and the write-up. ?hours=N window (0 = all time)."""
-    from server.db import get_db
-    hours = request.args.get('hours', 24, type=float)
-    now = time.time()
-    since = now - hours * 3600 if hours > 0 else 0
-    db = get_db()
-
-    def series(name):
-        return [r[0] for r in db.execute("SELECT value FROM metrics WHERE name=? AND ts>?", (name, since))]
-
-    def count(name):
-        return db.execute("SELECT COUNT(*) FROM metrics WHERE name=? AND ts>?", (name, since)).fetchone()[0]
-
-    cams = []
-    for c in db.execute("SELECT * FROM cameras ORDER BY id").fetchall():
-        kinds = dict(db.execute("SELECT kind, COUNT(*) FROM frames WHERE cam_id=? AND ts>? GROUP BY kind",
-                                (c['id'], since)).fetchall())
-        cams.append({"id": c['id'], "name": c['name'], "online": bool(c['last_seen'] and now - c['last_seen'] < ONLINE_WINDOW_S),
-                     "rssi": c['rssi'], "captured": c['captured'] or 0, "sent": c['sent'] or 0,
-                     "frames": sum(kinds.values()), "kinds": kinds})
-    captured = sum(c['captured'] for c in cams)
-    sent = sum(c['sent'] for c in cams)
-
-    # Claude calls per hour (for the bar chart), oldest → newest
-    span_h = int(hours) if hours > 0 else max(1, int((now - (db.execute(
-        "SELECT MIN(ts) FROM metrics WHERE name='llm_calls'").fetchone()[0] or now)) // 3600) + 1)
-    span_h = min(span_h, 72)
-    start = now - span_h * 3600
-    per_hour = [0] * span_h
-    for (ts,) in db.execute("SELECT ts FROM metrics WHERE name='llm_calls' AND ts>?", (start,)):
-        per_hour[min(span_h - 1, int((ts - start) // 3600))] += 1
-
-    events = dict(db.execute("SELECT type, COUNT(*) FROM events WHERE ts>? GROUP BY type", (since,)).fetchall())
-    pushed = db.execute("SELECT COUNT(*) FROM events WHERE ts>? AND notified=1", (since,)).fetchone()[0]
-    out = {
-        "hours": hours, "server_ts": now,
-        "cameras": cams,
-        "on_camera": {"captured": captured, "sent": sent,
-                      "saved_pct": round(100 * (1 - sent / captured), 1) if captured else None},
-        "funnel": [   # server side, same window: how few frames reach the expensive steps
-            # "share" = % of the step above; only where the step really is a subset of it
-            {"stage": "Frames received", "n": sum(c['frames'] for c in cams)},
-            {"stage": "Still frames pixel-checked", "n": count('zone_diff_frac'), "share": True},
-            {"stage": "Sent to Claude", "n": count('llm_calls'), "share": True},
-            {"stage": "Events logged (all kinds)", "n": sum(events.values())},
-            {"stage": "Pushed to Telegram", "n": pushed, "share": True},
-        ],
-        "yolo_ms": _stats(series('yolo_ms')),
-        "llm_ms": _stats(series('llm_ms')),
-        "llm_input_tokens": _stats(series('llm_input_tokens')),
-        "llm_output_tokens": _stats(series('llm_output_tokens')),
-        "llm_failures": count('llm_failures'),
-        "llm_blocked": count('zone_occluded_llm'),
-        "alert_latency_ms": _stats(series('alert_latency_ms')),
-        "snap_latency_ms": _stats(series('snap_latency_ms')),
-        "pipeline_lag_ms": _stats(series('pipeline_lag_ms')),
-        "llm_per_hour": {"start": start, "counts": per_hour},
-        "events": events,
-    }
-    try:   # labeled accuracy trials (tools/trials.py), if any were run
-        rows = db.execute("SELECT * FROM trials ORDER BY ts").fetchall()
-        out["trials"] = [dict(r) for r in rows]
-    except Exception:
-        out["trials"] = []
-    db.close()
-    return jsonify(out)
 
 
 # Serve frame images

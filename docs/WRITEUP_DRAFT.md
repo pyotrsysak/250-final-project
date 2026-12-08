@@ -16,8 +16,7 @@ away, a watched item disappearing or motion is also pushed. Everything is logged
   SQLite, Telegram bot, Mosquitto broker on port 1883, laptop battery as a virtual sensor (psutil).
 - **Web dashboard (Flask + plain HTML/JS, polling):** Home (core items; a card per camera: latest photo,
   what's on the surface now, what it reminds you about, rename / pick items / calibrate; live activity feed),
-  Items (each item: where it is now or when it was taken, with its brought/taken timeline), History
-  (timeline by day with photos and filters), Stats (the numbers below, live). An "I'm leaving" button on every page.
+  History (timeline by day with photos and filters). An "I'm leaving" button on every page.
 - **Cloud:** Claude vision API, Telegram Bot API. **Phone:** alerts, queries, live location; its hotspot is the demo network.
 
 **HTTP for images, MQTT for control.** A 9–20 KB JPEG sent on change fits a POST with metadata headers

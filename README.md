@@ -28,9 +28,8 @@ A Flask dashboard shows live views, setup, an event timeline and metrics.
   calculator on the desk?", "did I take my wallet?"); if the log says no, it takes a fresh photo and looks
   before answering. Plus `/snap`, `/where`, `/history`, `/status`, …
 - **Web dashboard:** Home (every camera: photo, what's on it now, what it reminds you about, edit /
-  calibrate; core items; live activity feed), Items (every item ever seen: where it is now or when it was
-  taken, with its full brought/taken timeline), History (day-by-day timeline with photos and filters),
-  Stats (measured numbers for the write-up).
+  calibrate; core items; live activity feed) and History (day-by-day timeline with photos and filters).
+  The measured numbers for the write-up come from `tools/metrics_report.py`.
 - Virtual sensor: laptop battery / charging (psutil) → alerts while away.
 
 ## Hardware
@@ -54,7 +53,7 @@ a free GPIO each (candidates GPIO 14 and 21; check the silkscreen). Board 5 V an
         │  └─MQTT status every 10 s (LWT offline)──▶ Mosquitto :1883 ◀─────┤ zones worker: pixel gate → Claude
         └────MQTT commands (snap, recalibrate, tuning)◀────────────────────┤ rules engine (departure, alerts)
                                                                            │ SQLite (frames, states, events, metrics)
- Phone (Telegram app) ◀──── long polling / push alerts ──── Telegram bot ◀─┘ Flask dashboard (Home/History/Stats)
+ Phone (Telegram app) ◀──── long polling / push alerts ──── Telegram bot ◀─┘ Flask dashboard (Home/History)
  Phone live location ───────────────────────────────────▶ geofence (location.py)
 ```
 
@@ -174,10 +173,9 @@ answers. Or just type a question: "where are my keys?", "is my calculator on cam
 
 Dashboard pages: **Home** (core items bar; a card per camera: latest photo, items on it now, which ones it
 reminds you about, offline / not-calibrated / camera-moved warnings, Edit panel to rename / pick items /
-calibrate, "Refresh photo"; plus a live feed of what happened) · **Items** (one row per item: on which camera
-now, or when it was taken; click for every time it was brought in, taken, or left behind) · **History** (grouped by day, filters: items / alerts / home & away / people,
-camera, item search; photos open full size; 📲 marks what was pushed to the phone) · **Stats** (on-camera
-filtering, frame funnel, Claude and alert latency, Claude calls per hour, trial accuracy, per-camera counters).
+calibrate, "Refresh photo"; plus a live feed of what happened) · **History** (grouped by day, filters:
+items / alerts / home & away / people, camera, item search; photos open full size; 📲 marks what was pushed to
+the phone).
 
 ## External libraries
 **Python** (`requirements.txt`):

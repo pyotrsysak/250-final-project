@@ -1,5 +1,5 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
-"""Print the measured numbers for the write-up (same data as the dashboard's Stats page).
+"""Print the measured numbers for the write-up (from the metrics, events and trials tables).
 
 Usage:
   venv/bin/python tools/metrics_report.py              # all time
