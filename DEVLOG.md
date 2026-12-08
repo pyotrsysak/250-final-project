@@ -322,3 +322,11 @@ Cam 3 wouldn't connect after a reset. Same cause as Dec 6: the hotspot was on ch
 - Weak Wi-Fi (< about −70 dBm) caused ~30 s stalls (HTTP/MQTT timeouts) without a reboot → keep the hotspot phone central.
 - winget's Mosquitto installer also starts a Windows **service** on localhost:1883 that silently swallowed test commands
   (only relevant when testing on the Windows laptop).
+
+## [server] Location departure: first live test, radius 150 m → 50 m (Dec 7, 2026, ~4:15 PM)
+
+**First real test of location departure** (until now every departure had been the button). Walked out of the apartment with only the phone: no reminder. Two causes:
+1. **Home had never been set.** The dashboard said "Home not set": `/sethome` was sent three times, but the location itself never was (the location screen was opened, but "Send My Current Location" wasn't tapped). Telegram only asks for location permission the first time you send one, which is also why there was no Location entry in Settings → Telegram yet. After sending it: "🏠 Home set", live location shared, the server got updates every few seconds.
+2. **150 m was too far.** A walk down the block didn't reach it (no departure logged while live updates were arriving). 150 m was chosen to be safe against GPS jitter, but it meant two blocks before anything happened.
+
+**Fix:** a 50 m radius that accounts for GPS accuracy. Each fix has an uncertainty (±m); we use **distance − accuracy = the closest you could be**. Leave when even that is > 50 m (so a vague indoor fix, e.g. 80 m ±40, can't fake a departure and arm intrusion alerts while you're home); come back when it's ≤ 30 m (a vague fix at home still counts as home). Hysteresis 50/30. Each fix's distance and accuracy is now recorded as a metric (never coordinates) so the next walk test can be checked afterwards. `test_location` updated for the new rule (incl. both vague-fix cases); all suites pass.

@@ -11,8 +11,11 @@ off"). Telegram keeps sending position updates to the bot over the same long-pol
   outside → inside the arrive radius = arrival   → rules.go_home("location")
 
 Design choices:
-  - Hysteresis: leave at > HOME_RADIUS_M (150 m), come back at < ARRIVE_RADIUS_M (100 m), so GPS
-    jitter near the boundary can't flap away/home.
+  - Small radius, GPS-aware: every fix comes with an accuracy (±m). We use the CLOSEST you could be,
+    distance minus accuracy. Leave when even that is > HOME_RADIUS_M (50 m): a vague fix indoors
+    (±40 m, 70 m off) can't fake a departure. Come back when it is <= ARRIVE_RADIUS_M (30 m): a vague
+    fix at home still counts as home. A 150 m radius meant walking two blocks before anything happened.
+  - Hysteresis (50 m out / 30 m back), so jitter near the boundary can't flap away/home.
   - Only *crossings* act. A fix at home while you're in manual away mode (demo) doesn't cancel it.
   - Several people: departure only when everyone who is live-sharing is outside; anyone crossing
     back in = arrival.
@@ -32,8 +35,8 @@ from server.db import get_db
 
 log = logging.getLogger(__name__)
 
-HOME_RADIUS_M = float(os.getenv('HOME_RADIUS_M', 150))        # farther than this → you left
-ARRIVE_RADIUS_M = float(os.getenv('ARRIVE_RADIUS_M', 100))    # closer than this → you're back
+HOME_RADIUS_M = float(os.getenv('HOME_RADIUS_M', 50))         # surely farther than this → you left
+ARRIVE_RADIUS_M = float(os.getenv('ARRIVE_RADIUS_M', 30))     # possibly closer than this → you're back
 MAX_ACCURACY_M = float(os.getenv('LOCATION_MAX_ACCURACY_M', 100))
 
 _lock = threading.Lock()
@@ -79,14 +82,19 @@ def on_location(user_id, name, lat, lon, accuracy=None, live_until=None, now=Non
         log.info(f"[location] {name}: fix ignored (±{accuracy:.0f} m)")
         return "inaccurate", None
     dist = _haversine_m(home["lat"], home["lon"], lat, lon)
+    near = max(0.0, dist - (accuracy or 0))     # the closest you could be, given the GPS uncertainty
+    from server.db import record_metric
+    record_metric("location_dist_m", dist)      # distances only, never coordinates
+    if accuracy:
+        record_metric("location_accuracy_m", accuracy)
 
     with _lock:
         prev = _people.get(user_id)
         was_inside = prev["inside"] if prev else None
         if was_inside is False:
-            inside = dist < ARRIVE_RADIUS_M
+            inside = near <= ARRIVE_RADIUS_M
         else:
-            inside = dist <= HOME_RADIUS_M
+            inside = near <= HOME_RADIUS_M
         _people[user_id] = {"name": name, "dist_m": dist, "inside": inside, "ts": now,
                             "live_until": live_until or now}
         # Everyone still live-sharing (plus this fix) is outside?
@@ -103,7 +111,8 @@ def on_location(user_id, name, lat, lon, accuracy=None, live_until=None, now=Non
         rules.go_home(reason="location")
         event = "arrived"
     else:
-        log.info(f"[location] {name}: {dist:.0f} m from home ({'inside' if inside else 'outside'})")
+        log.info(f"[location] {name}: {dist:.0f} m from home (±{accuracy or 0:.0f} m, "
+                 f"{'inside' if inside else 'outside'})")
     return event, dist
 
 

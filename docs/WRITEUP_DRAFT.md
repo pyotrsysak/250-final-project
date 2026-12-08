@@ -50,8 +50,10 @@ status heartbeats are small and many-to-one, which suits pub/sub; MQTT's retaine
    which returns {intent, items, camera}. The answer is built from SQLite (current camera states, added /
    removed events). If the log says "not there", the bot snaps that camera over MQTT and asks Claude about
    the fresh photo before answering "no".
-7. **Location geofence.** Telegram live-location updates → distance to home; leave at > 150 m, return at
-   < 100 m (hysteresis), crossings only, fixes worse than ±100 m ignored, all sharers must be out.
+7. **Location geofence.** Telegram live-location updates → distance to home minus the fix's GPS accuracy =
+   the closest you could be. Leave when that is > 50 m, return when it is ≤ 30 m (hysteresis), crossings only,
+   fixes worse than ±100 m ignored, all sharers must be out. A vague fix indoors can't fake a departure, so the
+   radius can be small.
 
 ## Key design choices
 - **Filter on the camera:** most frames never cross the network.

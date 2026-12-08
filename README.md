@@ -22,7 +22,7 @@ A Flask dashboard shows live views, setup, an event timeline and metrics.
 - **Forgotten-item alert on departure** with the camera's photo, once per item on every departure;
   **removal alert** for watched items while away; **intrusion alert** for motion while away (5-minute
   cooldowns for these).
-- **Departure from the phone's location** (Telegram live location, 150 m geofence), with `/away` / `/home`
+- **Departure from the phone's location** (Telegram live location, 50 m geofence that accounts for GPS accuracy), with `/away` / `/home`
   and a dashboard button as manual overrides.
 - **Telegram bot** (works from anywhere, long polling): ask in plain English ("where are my keys?", "is my
   calculator on the desk?", "did I take my wallet?"); if the log says no, it takes a fresh photo and looks
@@ -161,7 +161,8 @@ records what the system detected; `python tools/metrics_report.py` prints the nu
    (every object that wasn't in the calibration). If a camera is moved, its card warns that the picture no
    longer matches the calibration: recalibrate.
 3. **Telegram:** `/sethome` and send your current location from home, then **Share My Live Location → until
-   I turn it off**. Going > 150 m from home = departure; coming back within 100 m turns away mode off.
+   I turn it off**. Surely more than 50 m from home (distance minus the GPS uncertainty) = departure, about one building away;
+   possibly back within 30 m turns away mode off. Check with `/status` (shows your distance).
 4. **Manual away (demo):** the **I'm leaving / I'm back** button at the top of every dashboard page, or `/away` and `/home`.
    Intrusion and removal alerts arm 30 s after a manual away (time to walk out).
 
