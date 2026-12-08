@@ -5,8 +5,8 @@ CREATE TABLE IF NOT EXISTS cameras (
     name TEXT NOT NULL,
     last_seen REAL,
     rssi INTEGER,
-    captured INTEGER DEFAULT 0,   -- frames captured on device (from X-Captured / MQTT status)
-    sent INTEGER DEFAULT 0,       -- frames actually sent (X-Sent) → bandwidth saved = 1 - sent/captured
+    captured INTEGER DEFAULT 0,   -- frames captured on the camera (from X-Captured or MQTT status)
+    sent INTEGER DEFAULT 0,       -- frames actually sent (X-Sent). Bandwidth saved is 1 - sent/captured
     uptime INTEGER,
     heap INTEGER
 );
@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS zones (
     w REAL NOT NULL,
     h REAL NOT NULL,
     take_with_items TEXT DEFAULT '[]',
-    calib_frame_id INTEGER,              -- calibrated background frame (everything not in it is "new")
+    calib_frame_id INTEGER,              -- calibration background frame, anything not in it counts as new
     FOREIGN KEY (cam_id) REFERENCES cameras(id)
 );
 
@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS metrics (
     value REAL NOT NULL
 );
 
--- Indexes for the queries the dashboard/rules run constantly
+-- Indexes for the queries the dashboard and rules run all the time
 CREATE INDEX IF NOT EXISTS idx_frames_cam_ts ON frames(cam_id, preset, ts);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_zone_states_zone_ts ON zone_states(zone_id, ts);
@@ -86,22 +86,22 @@ INSERT OR IGNORE INTO cameras (id, name) VALUES (1, 'cam1');
 INSERT OR IGNORE INTO cameras (id, name) VALUES (2, 'cam2');
 INSERT OR IGNORE INTO cameras (id, name) VALUES (3, 'cam3');
 
--- Small key/value settings (e.g. 'home' = {"lat","lon"} for the location geofence)
+-- Small key/value settings, like 'home' which holds the lat/lon for the location geofence
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
 
--- Labeled accuracy trials (tools/trials.py): what the user did vs what the system concluded
+-- Labeled accuracy trials from tools/trials.py. Stores what the user did and what the system decided.
 CREATE TABLE IF NOT EXISTS trials (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     ts          REAL NOT NULL,
     cam_id      INTEGER,
     action      TEXT NOT NULL,        -- add | remove | none
-    item        TEXT,                 -- the item the user placed/removed (NULL for none)
+    item        TEXT,                 -- item the user placed or removed, NULL for none
     correct     INTEGER NOT NULL,     -- 1 if the final state matches what the user did
-    latency_s   REAL,                 -- user pressed Enter -> state first matched
-    detected    TEXT,                 -- JSON: objects the system listed at the end of the trial
-    spurious    TEXT,                 -- JSON: item events that should not have happened
+    latency_s   REAL,                 -- seconds from pressing Enter until the state first matched
+    detected    TEXT,                 -- JSON list of objects the system saw at the end of the trial
+    spurious    TEXT,                 -- JSON list of item events that shouldn't have happened
     notes       TEXT
 );

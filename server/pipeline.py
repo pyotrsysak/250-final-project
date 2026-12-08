@@ -2,16 +2,13 @@
 
 """Frame processing pipeline.
 
-/api/frame saves the JPEG + inserts a `frames` row, then calls submit(). A single
-background worker thread does the slow work (YOLO, later zones/LLM/rules) so the
-ESP32's HTTP POST returns in a few ms and the camera never blocks on inference.
+/api/frame saves the JPEG and adds a frames row, then calls submit(). One background thread runs
+YOLO and then hands the frame to zones and rules, so the camera's HTTP POST returns in a few ms
+instead of waiting on inference. We use a single worker because we don't want three YOLO runs at
+once on a laptop CPU, and it keeps frames in the order they arrived.
 
-Why one worker: YOLO inference isn't something we want running 3x in parallel on a
-laptop CPU, and serializing frames keeps zone/baseline updates in arrival order.
-
-Backpressure: if the queue backs up (e.g. 3 cams all in MOTION at 1 fps), `during`
-frames are skipped for YOLO. `start`/`settled`/`snap`/`patrol` frames are always
-processed because the zone/rules logic depends on them.
+If the queue backs up (like all 3 cameras sending motion frames at 1 fps), we skip YOLO on "during"
+frames. The other kinds always get processed since the zone and rules logic depends on them.
 """
 
 import json
@@ -24,18 +21,18 @@ from server.db import get_db, record_metric
 
 log = logging.getLogger(__name__)
 
-MAX_BACKLOG_FOR_DURING = 4     # skip YOLO on `during` frames once this many are queued
+MAX_BACKLOG_FOR_DURING = 4     # skip YOLO on "during" frames once this many are queued
 
 _q = queue.Queue()
 _worker = None
 
-# Lets other threads (Telegram /snap) wait for "the next processed frame from cam N".
+# Lets other threads like Telegram /snap wait for the next processed frame from a camera.
 _frame_cond = threading.Condition()
-_latest_processed = {}         # (cam_id, preset) -> {"frame_id", "path", "kind", "ts", "preset", "yolo"}
+_latest_processed = {}         # latest processed frame per (cam_id, preset)
 
 
 def submit(frame):
-    """frame: dict with id, cam_id, preset, kind, path, ts."""
+    """frame is a dict with id, cam_id, preset, kind, path and ts."""
     _q.put(frame)
 
 
@@ -48,8 +45,8 @@ def start():
 
 
 def wait_for_frame(cam_id, after_ts, preset=None, timeout=10.0):
-    """Block until cam_id (optionally a specific patrol preset) has a processed frame newer
-    than after_ts. Returns {"frame_id", "path", "kind", "ts", "preset", "yolo"} or None."""
+    """Wait until cam_id (or one of its patrol presets) has a processed frame newer than after_ts.
+    Returns {"frame_id", "path", "kind", "ts", "preset", "yolo"}, or None on timeout."""
     deadline = time.time() + timeout
     with _frame_cond:
         while True:
@@ -67,7 +64,7 @@ def queue_depth():
 
 
 def busy():
-    """True while any frame is queued OR being processed (unfinished_tasks drops only at task_done)."""
+    """True while a frame is queued or still being processed. unfinished_tasks only drops at task_done."""
     return _q.unfinished_tasks > 0
 
 
@@ -96,7 +93,7 @@ def _process(frame):
     lag_ms = (time.time() - frame["ts"]) * 1000
 
     if kind == "during" and _q.qsize() >= MAX_BACKLOG_FOR_DURING:
-        log.info(f"[pipeline] Backlog {_q.qsize()} — skipping YOLO on during frame {frame_id}")
+        log.info(f"[pipeline] Backlog {_q.qsize()}, skipping YOLO on during frame {frame_id}")
         yolo = {"skipped": "backlog", "detections": [], "person_present": False}
     else:
         try:
@@ -114,10 +111,10 @@ def _process(frame):
     db.commit()
     db.close()
 
-    # Zones (occlusion check, clean-baseline diff, LLM) run on their own worker thread
+    # Zones run on their own thread since the Claude calls are slow
     from server import zones
     zones.submit(frame, yolo)
-    # Rules: per-camera presence (→ departure), intrusion while away
+    # Rules update each camera's presence and check for intrusion while away
     rules.on_frame(frame, yolo)
 
     with _frame_cond:

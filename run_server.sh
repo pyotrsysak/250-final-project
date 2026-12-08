@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-# Start the server side: Mosquitto broker (if not already running) + Flask/YOLO/bot.
-# Usage: ./run_server.sh        (run from anywhere)
+# Starts the server side: the Mosquitto broker (if it isn't running already) and then the Flask app,
+# which also runs YOLO and the Telegram bot.
+# Usage: ./run_server.sh   (works from any folder)
 
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -13,7 +14,7 @@ if [ ! -f .env ]; then
 fi
 mkdir -p frames
 
-# --- Mosquitto (project config listens on 0.0.0.0:1883 so ESP32s can reach it) ---
+# --- Mosquitto (our config listens on 0.0.0.0:1883 so the ESP32s can reach it) ---
 MOSQ_PID=""
 if lsof -nP -iTCP:1883 -sTCP:LISTEN >/dev/null 2>&1; then
     echo "Mosquitto already listening on :1883"

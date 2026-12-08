@@ -4,7 +4,7 @@
 <div class="page-head">
     <div>
         <h1>Your things</h1>
-        <p id="summary">Loading…</p>
+        <p id="summary">Loading...</p>
     </div>
 </div>
 <div class="core-bar">
@@ -16,29 +16,29 @@
 <div class="home-grid">
     <section class="cams" id="cams"></section>
     <aside class="feed">
-        <div class="feed-head"><h3>What's been happening</h3><a href="/history">All history →</a></div>
-        <div class="feed-list" id="feed"><p class="empty">Loading…</p></div>
+        <div class="feed-head"><h3>What's been happening</h3><a href="/history">All history</a></div>
+        <div class="feed-list" id="feed"><p class="empty">Loading...</p></div>
     </aside>
 </div>
 
-<!-- Camera editor: name, what to alert on, calibration -->
+<!-- Side panel for editing a camera: its name, what to remind you about, and calibration -->
 <div class="scrim" id="scrim" onclick="closeEditor(); closeCore()"></div>
 <aside class="drawer" id="drawer" aria-label="Edit camera">
     <header><h2 id="edTitle">Edit camera</h2><button class="btn ghost" onclick="closeEditor()" aria-label="Close">×</button></header>
     <div class="content">
         <div class="field">
             <div class="label">What does this camera watch?</div>
-            <input id="edName" type="text" maxlength="40" placeholder="Desk, nightstand, door tray…">
+            <input id="edName" type="text" maxlength="40" placeholder="Desk, nightstand, door tray">
             <div class="hint">Used in alerts: "You left your keys on the <i>desk</i>".</div>
         </div>
         <div>
-            <div class="label">When I leave, remind me about…</div>
+            <div class="label">When I leave, remind me about</div>
             <div class="core-note" id="edCore"></div>
             <div class="switch-row" id="edAny" onclick="toggleAny()" style="margin-top:10px">
                 <div class="switch"></div>
                 <div><b>Anything left on this surface</b><span>Every object that wasn't there when you calibrated counts: pens, keys, whatever.</span></div>
             </div>
-            <div class="label" style="margin-top:16px">…or, on this camera only, also these</div>
+            <div class="label" style="margin-top:16px">Or, on this camera only, also these</div>
             <div class="pick" id="edPick"></div>
             <div class="field" style="margin-top:10px">
                 <input id="edAdd" type="search" placeholder="Add another item and press Enter">
@@ -62,7 +62,7 @@
     </footer>
 </aside>
 
-<!-- Core items: reminded about on every camera (server/items.py) -->
+<!-- Side panel for the core items, which every camera reminds you about (saved by server/items.py) -->
 <aside class="drawer" id="coreDrawer" aria-label="Core items">
     <header><h2>Core items</h2><button class="btn ghost" onclick="closeCore()" aria-label="Close">×</button></header>
     <div class="content">
@@ -92,17 +92,17 @@ function watchOf(z) {
     return {any: w.includes('anything'), items: w.filter(i => i !== 'anything')};
 }
 
-// Card body as an HTML string. Relative times are empty [data-ago] spans (filled by tickAgo), so the
-// string only changes when something real changes, and only then is the card re-rendered.
+// Builds the card body as an HTML string. Relative times are empty [data-ago] spans that tickAgo fills in,
+// so the string only changes when the data changes. We only re-render the card when it does.
 function cardBody(cam) {
     const z = zoneOf(cam);
-    if (!z) return `<div class="cam-title"><h2>Camera ${cam.id}</h2></div><p class="muted">Waiting for its first picture…</p>`;
+    if (!z) return `<div class="cam-title"><h2>Camera ${cam.id}</h2></div><p class="muted">Waiting for its first picture...</p>`;
     const w = watchOf(z), items = z.items || [];
     const extra = w.items.filter(i => !CORE.includes(i));
     const isWatched = i => w.any || CORE.includes(i) || w.items.includes(i);
     const chips = items.length
         ? `<div class="items">${items.map(i => `<span class="item ${isWatched(i) ? 'watched' : ''}">${esc(i)}</span>`).join('')}</div>`
-        : `<div class="clear-note">${z.calibrated ? 'Nothing here: the surface looks just like its calibration.' : '–'}</div>`;
+        : `<div class="clear-note">${z.calibrated ? 'Nothing here: the surface looks just like its calibration.' : '-'}</div>`;
     const alertsOn = w.any ? '<b>anything</b> left here'
         : (CORE.length ? `core items` : '') + (extra.length ? `${CORE.length ? ' + ' : ''}<b>${extra.map(esc).join(', ')}</b>` : '')
           || '<b>nothing</b> (reminders off)';
@@ -141,7 +141,7 @@ function upsertCard(cam) {
     }
     el.classList.toggle('offline', !cam.online);
     const img = el.querySelector('img'), f = cam.frame;
-    if (f && img.dataset.fid != f.id) { img.src = f.url; img.dataset.fid = f.id; }   // swap only on a new frame: no flicker
+    if (f && img.dataset.fid != f.id) { img.src = f.url; img.dataset.fid = f.id; }   // only swap the image on a new frame so it doesn't flicker
     img.style.display = f ? '' : 'none';
     el.querySelector('.noimg').style.display = f ? 'none' : '';
     const upd = el.querySelector('.upd');
@@ -187,7 +187,7 @@ async function refreshFeed() {
     } catch (e) { console.error(e); }
 }
 
-// ---------- editor ----------
+// ---------- camera editor ----------
 const ed = {camId: null, zoneId: null, any: false, items: new Set(), extra: []};
 function openEditor(camId) {
     const cam = LIVE.cameras.find(c => c.id === camId), z = zoneOf(cam), w = watchOf(z);
@@ -210,7 +210,7 @@ function renderEditor() {
     document.getElementById('edCore').innerHTML = CORE.length
         ? `Always: your core items (<b>${CORE.map(esc).join(', ')}</b>), on every camera. <a href="#" onclick="closeEditor(); openCore(); return false">Change core items</a>`
         : `No core items set. <a href="#" onclick="closeEditor(); openCore(); return false">Add some</a>`;
-    // Things seen here, what's selected and the standard names, A-Z (core items are already covered)
+    // Item buttons: things seen here, what's selected, and the standard names, sorted A-Z. Core items are left out since they're always on.
     const names = [...new Set([...(z.items || []), ...(z.seen_items || []), ...ed.items, ...ed.extra, ...VOCAB])]
         .filter(n => !CORE.includes(n)).sort((a, b) => a.localeCompare(b));
     const pick = document.getElementById('edPick');

@@ -1,8 +1,9 @@
 // Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
-// Pin map for FORIOT ESP32-S3-CAM (N16R8, OV3660).
-// Using CAMERA_MODEL_ESP32S3_EYE map (same as Freenove ESP32-S3-WROOM CAM) from the Arduino
-// CameraWebServer example. If esp_camera_init() fails, STOP and get the real pinout from the listing.
-// Free for servos (cam 1): GPIO 14 and 21 — not used below. Verify against board silkscreen.
+// Camera pin map for the FORIOT ESP32-S3-CAM (N16R8, OV3660).
+// This is the CAMERA_MODEL_ESP32S3_EYE map from the Arduino CameraWebServer example, which the Freenove
+// ESP32-S3-WROOM CAM also uses. If esp_camera_init() fails, get the real pinout from the product listing
+// instead of guessing. GPIO 14 and 21 aren't used here, so they're free for the servos on cam 1.
+// Check the board silkscreen before wiring.
 #pragma once
 
 #define PWDN_GPIO_NUM  -1

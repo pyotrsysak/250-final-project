@@ -1,36 +1,25 @@
 // Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 //
-// cam_node — "Did I Forget It?" camera node (ESP32-S3-CAM, OV3660)
+// cam_node is the firmware for one camera in our "Did I Forget It?" project (ESP32-S3-CAM with an OV3660).
 //
-// M4: on-device change detection + MQTT.
-//   * Capture VGA JPEG ~6-7 fps. Decode each to an 80x60 grayscale thumbnail (JPEG 1/8 scale decode),
-//     3x3 box blur. Change = fraction of (unmasked) pixels with |diff| > PIXEL_DELTA, measured two ways:
-//       vs the PREVIOUS thumbnail   -> "is something moving right now?"
-//       vs the REFERENCE thumbnail  -> "is the scene different from the last settled frame?"
-//     The reference catches slow, smooth changes (a hand sliding an item out) that never differ much
-//     between two neighbouring frames. Found live: a lighter removed slowly produced no frame at all.
-//   * State machine IDLE -> MOTION -> SETTLING -> IDLE:
-//       IDLE->MOTION     : big change vs previous OR vs reference -> send one "start" frame
-//       during MOTION    : send "during" frames at most 2 fps (server sees people)
-//       quiet SETTLE_MS  : send one "settled" frame -> IDLE, it becomes the new reference
-//       IDLE, no change  : send a "settled" frame every PERIODIC_MS anyway (safety net: the server always
-//                          has a picture <= 5 s old, and its own diff vs the clean baseline catches misses)
-//   * Only these frames go over HTTP. X-Captured vs X-Sent counters = bandwidth saved.
-//   * MQTT: status every 10 s on home/cam/{id}/status (retained, LWT = offline),
-//           commands on home/cam/{id}/cmd: {"snap":true} {"recalibrate":true} {"threshold":0.07}
-//           {"pixel_delta":25} {"settle_ms":2000} {"periodic_ms":5000} (0 = off)
-//           {"mask":[[x,y,w,h],...]} (normalized 0-1) {"reboot":true}
-//     Tunables + mask persist in NVS (Preferences), so live tuning survives reboots.
+// The camera grabs a VGA JPEG about 6 or 7 times a second and shrinks each one to an 80x60 grayscale
+// thumbnail. We count how many thumbnail pixels changed compared to the previous frame (is something moving
+// right now?) and compared to the last settled frame (is the scene different from before?). We added the
+// second check because a slow hand never counted as motion between two frames, so slowly removed items got missed.
 //
-// Wi-Fi: home Wi-Fi (optional WIFI2 in config.h) first when in range, else the phone hotspot; the laptop is
-//   found by mDNS name on either network, so nothing needs reflashing when its IP changes.
+// When something changes we send one "start" frame, then "during" frames at most twice a second while it keeps
+// moving, then one "settled" frame after it has been quiet for about 2 s. That settled frame becomes the new
+// reference. If nothing happens we still send a frame every 5 s by default so the server always has a recent picture.
+// The camera only sends these frames, and the captured vs sent counters show how much bandwidth we save.
 //
-// Protocol (CLAUDE.md §5): POST http://<server>:<port>/api/frame, raw JPEG body,
-//   headers X-Cam-Id, X-Kind, X-Seq, X-Captured, X-Sent (X-Preset only for patrol).
+// Frames go to the laptop over HTTP as a raw JPEG POST to /api/frame, with the camera ID, frame kind and
+// counters in X- headers. MQTT is used for a status message every 10 s and for commands from the server
+// (snap, recalibrate, thresholds, ignore mask, reboot). Settings changed over MQTT are saved in flash, so they
+// stay after a reboot. The camera joins home Wi-Fi or the phone hotspot and finds the laptop by its mDNS name.
 //
 // Arduino board settings: "ESP32S3 Dev Module", PSRAM: "OPI PSRAM", Flash Size: 16MB,
-//   USB CDC On Boot: Enabled, Partition: "16M Flash (3MB APP/9.9MB FATFS)".
-// Libraries: PubSubClient (Nick O'Leary), ArduinoJson 7 (Benoit Blanchon). ESP32 core 3.3.x.
+// USB CDC On Boot: Enabled, Partition: "16M Flash (3MB APP/9.9MB FATFS)".
+// Libraries: PubSubClient and ArduinoJson 7, on ESP32 Arduino core 3.3.x.
 
 #include "esp_camera.h"
 #include "img_converters.h"
@@ -43,30 +32,30 @@
 #include "config.h"
 #include "camera_pins.h"
 
-// ---- defaults (override any of these in config.h) ----
+// Defaults. Any of these can be overridden in config.h.
 #ifndef MQTT_PORT
 #define MQTT_PORT 1883
 #endif
 #ifndef PIXEL_DELTA
-#define PIXEL_DELTA 25            // per-pixel |diff| (0-255) that counts as "changed"
+#define PIXEL_DELTA 25            // how much a pixel (0-255) has to change to count as changed
 #endif
 #ifndef CHANGE_FRAC
 #define CHANGE_FRAC 0.07f         // fraction of changed pixels that counts as motion
 #endif
 #ifndef SETTLE_MS
-#define SETTLE_MS 2000            // quiet this long -> "settled"
+#define SETTLE_MS 2000            // how long it has to stay quiet before we call it settled
 #endif
 #ifndef DURING_MIN_MS
 #define DURING_MIN_MS 500         // at most 2 "during" frames per second
 #endif
 #ifndef PERIODIC_MS
-#define PERIODIC_MS 5000          // IDLE: send a "settled" frame this often even with no change (0 = off)
+#define PERIODIC_MS 5000          // when idle, send a "settled" frame this often anyway (0 turns it off)
 #endif
 #ifndef MIN_SEND_GAP_MS
-#define MIN_SEND_GAP_MS 500       // global rate limit for start/during frames
+#define MIN_SEND_GAP_MS 500       // overall rate limit for start and during frames
 #endif
 #ifndef CAPTURE_PERIOD_MS
-#define CAPTURE_PERIOD_MS 150     // ~6-7 fps capture + compare
+#define CAPTURE_PERIOD_MS 150     // about 6-7 captures and compares per second
 #endif
 #ifndef STATUS_PERIOD_MS
 #define STATUS_PERIOD_MS 10000
@@ -74,30 +63,31 @@
 
 #define LOGF(fmt, ...) Serial.printf("[%8lu] " fmt "\n", millis(), ##__VA_ARGS__)
 
-// ---- thumbnail for change detection: VGA (640x480) decoded at 1/8 = 80x60 ----
+// Thumbnail buffers for change detection. VGA (640x480) decoded at 1/8 scale is 80x60.
 static const int SW = 80, SH = 60, SN = SW * SH;
 static uint8_t rgbBuf[SN * 2];
 static uint8_t grayRaw[SN], grayCur[SN], grayPrev[SN];
-static uint8_t grayRef[SN];        // the scene at the last settled frame (reference for slow changes)
-static uint8_t maskBits[SN];       // 1 = ignore this pixel
+static uint8_t grayRef[SN];        // scene at the last settled frame, used to catch slow changes
+static uint8_t maskBits[SN];       // 1 means ignore this pixel
 static bool havePrev = false;
-static int byteOrder = -1;         // RGB565 byte order from decoder: -1 unknown, 0 = high byte first, 1 = low first
+static int byteOrder = -1;         // RGB565 byte order. -1 = not known yet, 0 = high byte first, 1 = low byte first
 
-// ---- runtime tunables (persisted in NVS) ----
+// Settings that can be changed over MQTT. They get saved in flash (NVS).
 Preferences prefs;
 int pixelDelta = PIXEL_DELTA;
 float changeFrac = CHANGE_FRAC;
 uint32_t settleMs = SETTLE_MS;
 uint32_t periodicMs = PERIODIC_MS;
 
-// ---- state machine ----
+// State machine. IDLE goes to MOTION on a change, MOTION goes to SETTLING once things stop moving,
+// and SETTLING goes back to IDLE after settleMs of quiet.
 enum State { IDLE, MOTION, SETTLING };
 const char *STATE_NAMES[] = {"IDLE", "MOTION", "SETTLING"};
 State state = IDLE;
 uint32_t lastChangeMs = 0, lastDuringMs = 0, lastSendMs = 0, lastPeriodicMs = 0;
 float lastFrac = 0, lastFracRef = 0;
 
-// ---- counters / network ----
+// Counters and network stuff
 IPAddress serverIp;
 String serverUrl;
 uint32_t seqNo = 0, capturedCount = 0, sentCount = 0;
@@ -108,7 +98,7 @@ String topicCmd, topicStatus;
 volatile bool snapRequested = false, recalRequested = false, rebootRequested = false;
 bool bootFrameSent = false;
 
-// ================================================================ camera
+// ---- Camera ----
 bool initCamera() {
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_0;
@@ -125,7 +115,7 @@ bool initCamera() {
   c.pin_reset = RESET_GPIO_NUM;
   c.xclk_freq_hz = 20000000;
   c.pixel_format = PIXFORMAT_JPEG;
-  c.frame_size = FRAMESIZE_VGA;          // must stay VGA: thumbnail math assumes 640x480 / 8 = 80x60
+  c.frame_size = FRAMESIZE_VGA;          // has to stay VGA because the thumbnail code assumes 640x480 / 8 = 80x60
   c.jpeg_quality = 12;
   c.fb_count = 2;
   c.fb_location = CAMERA_FB_IN_PSRAM;
@@ -142,12 +132,12 @@ bool initCamera() {
   }
   sensor_t *s = esp_camera_sensor_get();
   LOGF("Camera OK. Sensor PID=0x%x", s->id.PID);
-  if (s->id.PID == OV3660_PID) {   // OV3660 ships flipped + oversaturated
+  if (s->id.PID == OV3660_PID) {   // the OV3660 picture comes out flipped and oversaturated
     s->set_vflip(s, 1);
     s->set_brightness(s, 1);
     s->set_saturation(s, -2);
   }
-  for (int i = 0; i < 5; i++) {    // let auto-exposure settle
+  for (int i = 0; i < 5; i++) {    // throw away a few frames so auto exposure can settle
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb) esp_camera_fb_return(fb);
     delay(100);
@@ -155,23 +145,24 @@ bool initCamera() {
   return true;
 }
 
-// ================================================================ change detection
+// ---- Change detection ----
 static inline uint8_t lum565(uint16_t c) {
   int r = (c >> 11) & 0x1f, g = (c >> 5) & 0x3f, b = c & 0x1f;
-  return (uint8_t)((r * 8 * 77 + g * 4 * 150 + b * 8 * 29) >> 8);   // ITU-R 601 luma, 0-255
+  return (uint8_t)((r * 8 * 77 + g * 4 * 150 + b * 8 * 29) >> 8);   // standard luma weights (ITU-R 601), gives 0-255
 }
 static inline uint16_t px565(int i, int order) {
   return order == 0 ? (uint16_t)((rgbBuf[2 * i] << 8) | rgbBuf[2 * i + 1])
                     : (uint16_t)((rgbBuf[2 * i + 1] << 8) | rgbBuf[2 * i]);
 }
 
-// JPEG -> 80x60 RGB565 (decoder does the 1/8 downscale for free) -> gray -> 3x3 box blur.
+// The JPEG decoder can scale down by 8 for free, so we decode straight to 80x60 RGB565,
+// convert to gray and do a 3x3 box blur to cut down on noise.
 bool makeThumb(camera_fb_t *fb, uint8_t *out) {
   if (!jpg2rgb565_bounded(fb->buf, fb->len, rgbBuf, sizeof(rgbBuf), JPG_SCALE_8X)) return false;
 
   if (byteOrder < 0) {
-    // Auto-detect RGB565 byte order once: the correct order gives a much smoother image
-    // (wrong order scrambles the green bits -> huge neighbour-to-neighbour jumps).
+    // Figure out the RGB565 byte order once. The wrong order scrambles the green bits and the image
+    // looks really noisy, so we pick the order that gives the smoother image.
     uint32_t rough[2] = {0, 0};
     for (int o = 0; o < 2; o++) {
       for (int i = 1; i < SN; i++)
@@ -202,7 +193,7 @@ bool makeThumb(camera_fb_t *fb, uint8_t *out) {
   return true;
 }
 
-// Fraction of unmasked thumbnail pixels that differ by more than pixelDelta between a and b.
+// Returns the fraction of unmasked pixels that differ by more than pixelDelta between a and b.
 float changedFraction(const uint8_t *a, const uint8_t *b) {
   int changed = 0, total = 0;
   for (int i = 0; i < SN; i++) {
@@ -213,7 +204,8 @@ float changedFraction(const uint8_t *a, const uint8_t *b) {
   return total ? (float)changed / total : 0.0f;
 }
 
-// mask JSON: [[x,y,w,h],...] normalized 0-1. Empty array clears.
+// The mask is a list of boxes like [[x,y,w,h], ...] with coordinates from 0 to 1.
+// Pixels inside a box are ignored. An empty list clears the mask.
 void applyMask(JsonArrayConst rects) {
   memset(maskBits, 0, sizeof(maskBits));
   int n = 0;
@@ -243,15 +235,15 @@ void loadSettings() {
        settleMs, periodicMs);
 }
 
-// ================================================================ network
-// Known Wi-Fi networks in PRIORITY order: the optional WIFI2 (home Wi-Fi) first when it's in range, the phone
-// hotspot (WIFI_SSID) as the fallback. Priority, not signal strength: the camera must be on the same network as
-// the laptop, and at home that's the home Wi-Fi. Without WIFI2 in config.h this behaves exactly as before.
+// ---- Network ----
+// Known Wi-Fi networks in the order we try them. If WIFI2 (home Wi-Fi) is set in config.h and in range we
+// use it, otherwise the phone hotspot. We go by this order instead of signal strength because the camera has
+// to be on the same network as the laptop, and at home that's the home Wi-Fi.
 #if defined(WIFI2_SSID) && !defined(WIFI2_SERVER_IP)
 #define WIFI2_SERVER_IP SERVER_IP_FALLBACK
 #endif
 struct KnownNet {
-  const char *ssid, *pass, *serverIp;   // serverIp = fallback if mDNS can't find the laptop on that network
+  const char *ssid, *pass, *serverIp;   // serverIp is used if mDNS can't find the laptop on that network
 };
 const KnownNet NETS[] = {
 #ifdef WIFI2_SSID
@@ -260,14 +252,14 @@ const KnownNet NETS[] = {
   {WIFI_SSID, WIFI_PASS, SERVER_IP_FALLBACK},
 };
 const int N_NETS = sizeof(NETS) / sizeof(NETS[0]);
-int netIdx = N_NETS - 1;   // the network we're on
+int netIdx = N_NETS - 1;   // index of the network we're on
 
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(("cam" + String(CAM_ID)).c_str());
   WiFi.setSleep(false);
-  netIdx = N_NETS - 1;   // nothing known in range -> try the hotspot (as before)
-  if (N_NETS > 1) {      // one scan (~2 s), then the first known network that is in range
+  netIdx = N_NETS - 1;   // the hotspot is last in the list, use it if nothing else is found
+  if (N_NETS > 1) {      // scan once (about 2 s) and pick the first known network in range
     WiFi.disconnect();
     int n = WiFi.scanNetworks();
     bool found = false;
@@ -299,6 +291,7 @@ void connectWiFi() {
   LOGF("Wi-Fi OK. IP=%s RSSI=%d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
 }
 
+// Look up the laptop by mDNS name, or use the fallback IP for this network.
 void resolveServer() {
   IPAddress ip;
   static bool mdnsStarted = false;
@@ -325,7 +318,7 @@ int postFrame(camera_fb_t *fb, const char *kind) {
   http.addHeader("X-Kind", kind);
   http.addHeader("X-Seq", String(++seqNo));
   http.addHeader("X-Captured", String(capturedCount));
-  http.addHeader("X-Sent", String(sentCount + 1));
+  http.addHeader("X-Sent", String(sentCount + 1));   // +1 so the count includes this frame
   uint32_t t0 = millis();
   int code = http.POST(fb->buf, fb->len);
   uint32_t dt = millis() - t0;
@@ -343,7 +336,7 @@ int postFrame(camera_fb_t *fb, const char *kind) {
   return code;
 }
 
-// ================================================================ MQTT
+// ---- MQTT ----
 void publishStatus() {
   if (!mqtt.connected()) return;
   JsonDocument d;
@@ -364,7 +357,7 @@ void publishStatus() {
   d["periodic_ms"] = periodicMs;
   char buf[512];
   size_t n = serializeJson(d, buf, sizeof(buf));
-  mqtt.publish(topicStatus.c_str(), (const uint8_t *)buf, n, true);   // retained: dashboard sees last status at once
+  mqtt.publish(topicStatus.c_str(), (const uint8_t *)buf, n, true);   // retained so the dashboard gets the last status right away
 }
 
 void onMqtt(char *topic, byte *payload, unsigned int len) {
@@ -374,7 +367,7 @@ void onMqtt(char *topic, byte *payload, unsigned int len) {
     LOGF("!! bad JSON in cmd");
     return;
   }
-  // Heavy work (HTTP POST) happens in loop(), not inside this callback.
+  // Only set flags here. The actual HTTP POST happens later in loop().
   if (doc["snap"] | false) snapRequested = true;
   if (doc["recalibrate"] | false) recalRequested = true;
   if (doc["reboot"] | false) rebootRequested = true;
@@ -400,7 +393,7 @@ void onMqtt(char *topic, byte *payload, unsigned int len) {
     serializeJson(doc["mask"], s);
     prefs.putString("mask", s);
   }
-  publishStatus();   // immediate ack with new settings
+  publishStatus();   // send status right away so the server sees the new settings
 }
 
 void mqttEnsure() {
@@ -408,7 +401,7 @@ void mqttEnsure() {
   if (mqtt.connected() || millis() - lastTry < 5000) return;
   lastTry = millis();
   String id = "cam" + String(CAM_ID);
-  // Last Will: broker publishes "offline" for us if we drop off the network
+  // Last will message, so the broker marks us offline if we drop off the network
   if (mqtt.connect(id.c_str(), nullptr, nullptr, topicStatus.c_str(), 0, true, "{\"online\":false}")) {
     mqtt.subscribe(topicCmd.c_str());
     LOGF("MQTT connected, subscribed %s", topicCmd.c_str());
@@ -418,7 +411,7 @@ void mqttEnsure() {
   }
 }
 
-// ================================================================ main
+// ---- Main ----
 void setup() {
   Serial.begin(115200);
   delay(1500);
@@ -442,7 +435,7 @@ void loop() {
   if (WiFi.status() != WL_CONNECTED) {
     LOGF("Wi-Fi lost, reconnecting");
     connectWiFi();
-    resolveServer();   // may be a different network now (home Wi-Fi <-> hotspot): find the laptop again
+    resolveServer();   // we might be on the other network now, so look up the laptop again
   }
   if (postFailStreak >= 5) {
     LOGF("5 POST failures in a row, re-resolving server");
@@ -470,7 +463,7 @@ void loop() {
   }
   capturedCount++;
 
-  if (snapRequested) {          // on-demand photo (Telegram /snap, dashboard)
+  if (snapRequested) {          // photo asked for by Telegram /snap or the dashboard
     snapRequested = false;
     postFrame(fb, "snap");
   }
@@ -483,7 +476,7 @@ void loop() {
   }
   uint32_t thumbUs = micros() - t0;
 
-  if (recalRequested) {         // new reference: forget previous thumb, give server a fresh baseline frame
+  if (recalRequested) {         // reset our reference and send the server a fresh baseline frame
     recalRequested = false;
     havePrev = false;
     state = IDLE;
@@ -491,20 +484,20 @@ void loop() {
     postFrame(fb, "settled");
   }
 
-  if (!havePrev) {               // boot or recalibrate: this scene is the reference
+  if (!havePrev) {               // after boot or recalibrate, the current scene becomes the reference
     memcpy(grayPrev, grayCur, SN);
     memcpy(grayRef, grayCur, SN);
     havePrev = true;
     lastPeriodicMs = millis();
-    if (!bootFrameSent) {       // first frame after boot = initial baseline for the server
+    if (!bootFrameSent) {       // the first frame after boot is the server's starting baseline
       bootFrameSent = postFrame(fb, "settled") == 200;
     }
     esp_camera_fb_return(fb);
     return;
   }
 
-  float frac = changedFraction(grayCur, grayPrev);     // vs previous frame: moving right now?
-  float fracRef = changedFraction(grayCur, grayRef);   // vs last settled scene: changed at all?
+  float frac = changedFraction(grayCur, grayPrev);     // compared to the previous frame, is something moving?
+  float fracRef = changedFraction(grayCur, grayRef);   // compared to the last settled frame, did anything change?
   lastFrac = frac;
   lastFracRef = fracRef;
   memcpy(grayPrev, grayCur, SN);
@@ -519,10 +512,10 @@ void loop() {
         LOGF("IDLE -> MOTION  frac=%.3f ref=%.3f (thumb %lu us)", frac, fracRef, thumbUs);
         if (now - lastSendMs >= MIN_SEND_GAP_MS) postFrame(fb, "start");
       } else if (periodicMs > 0 && now - lastSendMs >= periodicMs && now - lastPeriodicMs >= periodicMs) {
-        lastPeriodicMs = now;   // own timer, so a failed POST doesn't retry on every frame
+        lastPeriodicMs = now;   // separate timer so a failed POST doesn't retry on every frame
         LOGF("IDLE periodic frame  ref=%.3f", fracRef);
         postFrame(fb, "settled");
-        memcpy(grayRef, grayCur, SN);   // scene unchanged: follow slow lighting drift
+        memcpy(grayRef, grayCur, SN);   // nothing changed, so update the reference to follow slow lighting changes
       }
       break;
     case MOTION:
@@ -541,7 +534,7 @@ void loop() {
         if (now - lastChangeMs >= settleMs) {
           state = IDLE;
           LOGF("SETTLING -> IDLE (settled)");
-          postFrame(fb, "settled");   // always sent: this is the frame the server diffs zones on
+          postFrame(fb, "settled");   // always sent because the server compares its zones on settled frames
           memcpy(grayRef, grayCur, SN);   // the settled scene is the new reference
         }
       }

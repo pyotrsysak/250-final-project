@@ -22,15 +22,15 @@
     <span class="count" id="count"></span>
 </div>
 
-<div id="days"><p class="empty">Loading…</p></div>
+<div id="days"><p class="empty">Loading...</p></div>
 <div class="more"><button class="btn" id="older" style="display:none" onclick="load(true)">Show older</button></div>
 <div class="lightbox" id="lb" onclick="this.classList.remove('open')"><img alt=""></div>
 {% endblock %}
 
 {% block scripts %}
 <script>
-// Filters map to event types (server/rules.py + zones.py write these). Person seen/gone is routine,
-// so it only shows under "People seen".
+// Each filter button maps to a list of event types (written by server/rules.py and zones.py).
+// Person seen/gone events happen all the time, so they only show under "People seen".
 const CATS = {
     all: 'item_added,item_removed,forgotten_item,intrusion,battery_low,unplugged,departure,home',
     items: 'item_added,item_removed',
@@ -95,7 +95,7 @@ async function load(older = false) {
     } catch (e) { console.error(e); }
 }
 
-// Refresh in the background only if the user is looking at the newest page and not typing
+// Background refresh. Skipped while the user is typing a search or has loaded older events.
 async function refresh() {
     if (document.activeElement?.id === 'fitem' || events.length > PAGE) return;
     await load();
@@ -116,7 +116,7 @@ document.getElementById('days').addEventListener('click', e => {
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') document.getElementById('lb').classList.remove('open'); });
 
-(async () => {   // camera names for the filter
+(async () => {   // fill the camera dropdown with the camera names
     try {
         const live = await api('/api/live');
         document.getElementById('fcam').innerHTML += live.cameras.map(c => {

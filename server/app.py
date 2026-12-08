@@ -1,6 +1,7 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-"""Flask server — receives frames from cameras, runs detection, serves dashboard."""
+"""Main Flask server. Cameras POST frames to /api/frame, which saves them and hands them to the
+background workers (YOLO, zone checks, rules). This file also serves the dashboard and its JSON API."""
 
 import os
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 from flask import Flask, request, jsonify, render_template, send_from_directory, redirect
 from dotenv import load_dotenv
 
-# Add project root to path so we can import server modules
+# Put the repo root on the path so the server.* imports work when this is run as a script
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 load_dotenv()
@@ -23,45 +24,46 @@ logging.basicConfig(
     datefmt='%H:%M:%S',
 )
 log = logging.getLogger(__name__)
-# httpx (used by python-telegram-bot) logs every request URL at INFO, and Telegram URLs contain
-# the bot token. Keep it at WARNING so the token never lands in logs (also stops getUpdates spam).
+# python-telegram-bot uses httpx, which logs every request URL at INFO. Those URLs contain the bot
+# token, so we turn httpx down to WARNING to keep the token out of the log. It also cuts the getUpdates spam.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # --- Config ---
 HOST = os.getenv('SERVER_HOST', '0.0.0.0')
-PORT = int(os.getenv('SERVER_PORT', 8000))  # not 5000: macOS AirPlay Receiver owns it
+PORT = int(os.getenv('SERVER_PORT', 8000))  # macOS AirPlay already uses port 5000, so we use 8000
 FRAMES_DIR = os.path.join(os.path.dirname(__file__), '..', os.getenv('FRAMES_DIR', 'frames'))
 
 app = Flask(__name__)
-app.config["TEMPLATES_AUTO_RELOAD"] = True   # dashboard edits show up on refresh, no restart
+app.config["TEMPLATES_AUTO_RELOAD"] = True   # template edits show up on refresh without a restart
 
-# Ensure frames directory exists
+# Make the frames folder if it isn't there yet
 Path(FRAMES_DIR).mkdir(parents=True, exist_ok=True)
 
 
-# --- Init DB on startup ---
+# --- Startup: database and background threads ---
 def _init():
     from server.db import init_db
     init_db()
 
-    # Start the YOLO worker (loads + warms up the model in its own thread)
+    # YOLO worker. It loads and warms up the model on its own thread.
     from server import pipeline, zones
-    zones.ensure_camera_zones()   # one full-frame zone per camera (named on the Home page)
+    zones.ensure_camera_zones()   # each camera gets one full-frame zone, named on the Home page
     pipeline.start()
-    zones.start()   # zone diff + LLM worker (fed by the pipeline)
+    zones.start()   # zone diff and LLM worker, fed by the pipeline
     from server import rules
-    rules.start()   # departure / away-mode tick loop (1 s)
+    rules.start()   # checks departure and away mode once a second
 
-    # Start MQTT (non-blocking, tolerates missing broker)
+    # Start MQTT in the background. The server still runs if the broker isn't up.
     from server.mqtt_bridge import start_mqtt
     start_mqtt()
 
-    # Start battery publisher
+    # Laptop battery publisher (psutil)
     from server.mqtt_bridge import publish
     from server.battery import start_battery_publisher
     start_battery_publisher(publish)
 
-    # Push-alert sender (notify.py) + Telegram bot (non-blocking, tolerate missing token)
+    # Alert sender (notify.py) and the Telegram bot. Both run in the background and the server
+    # still starts if the token is missing.
     from server import notify
     notify.start()
     from server.bot import start_bot
@@ -73,16 +75,11 @@ def _init():
 # ============================================================
 @app.route('/api/frame', methods=['POST'])
 def receive_frame():
-    """Receive a JPEG frame from a camera node.
+    """Takes one JPEG from a camera node. The body is the raw JPEG bytes.
 
-    Headers:
-        X-Cam-Id: 1|2|3
-        X-Kind: start|during|settled|snap|patrol
-        X-Preset: preset index (cam 1 patrol, else 0)
-        X-Seq: monotonic frame counter
-        X-Captured: total frames captured on device
-        X-Sent: total frames sent from device
-    Body: raw JPEG bytes
+    Headers: X-Cam-Id (1 to 3), X-Kind (start, during, settled, snap or patrol), X-Preset (patrol
+    preset on cam 1, otherwise 0), X-Seq (frame counter), and X-Captured / X-Sent (how many frames
+    the camera has captured and sent since it booted).
     """
     try:
         cam_id = int(request.headers.get('X-Cam-Id', ''))
@@ -98,7 +95,7 @@ def receive_frame():
     if not jpeg_data or jpeg_data[:2] != b'\xff\xd8':
         return jsonify({"error": "body is not a JPEG"}), 400
 
-    # Save frame to disk (ms timestamp so a restarted camera's seq can't collide)
+    # Save to disk. The ms timestamp in the name keeps files unique even if a camera reboots and its seq restarts.
     ts = time.time()
     filename = f"cam{cam_id}_{int(ts * 1000)}_{seq}.jpg"
     filepath = os.path.join(FRAMES_DIR, filename)
@@ -112,7 +109,7 @@ def receive_frame():
         (cam_id, preset, ts, kind, filepath)
     )
     frame_id = cur.lastrowid
-    # captured/sent counters from the device → bandwidth-saved metric
+    # the camera's captured/sent counters, used for the bandwidth-saved metric
     db.execute(
         "UPDATE cameras SET last_seen=?, captured=?, sent=? WHERE id=?",
         (ts, captured, sent, cam_id)
@@ -121,9 +118,9 @@ def receive_frame():
     db.close()
 
     log.info(f"[frame] cam={cam_id} kind={kind} preset={preset} seq={seq} "
-             f"{len(jpeg_data) // 1024}KB → {filename} (frame_id={frame_id})")
+             f"{len(jpeg_data) // 1024}KB saved as {filename} (frame_id={frame_id})")
 
-    # YOLO / zones / rules happen in the background worker (server/pipeline.py)
+    # YOLO, zones and rules run in the background worker (server/pipeline.py) so we can reply right away
     from server import pipeline
     pipeline.submit({"id": frame_id, "cam_id": cam_id, "preset": preset,
                      "kind": kind, "path": filepath, "ts": ts})
@@ -136,8 +133,8 @@ def receive_frame():
 # ============================================================
 @app.route('/')
 def dashboard():
-    """Home: every camera (photo, what's on it now, what it reminds you about, edit/calibrate) and
-    recent activity. Static page; JS polls /api/live every 2 s."""
+    """Home page with a card for each camera and the recent activity feed. The page itself is static
+    and its JS polls /api/live every 2 s."""
     return render_template('home.html', page='home')
 
 
@@ -148,7 +145,7 @@ def history_page():
 
 @app.route('/api/core_items', methods=['GET', 'PUT'])
 def api_core_items():
-    """Core items: every camera reminds you about these when you leave (server/items.py)."""
+    """Gets or sets the core items, the things every camera reminds you about when you leave (see server/items.py)."""
     from server import items
     if request.method == 'PUT':
         data = request.get_json(force=True) or {}
@@ -158,7 +155,7 @@ def api_core_items():
     return jsonify({"core": items.get_core()})
 
 
-# Old addresses (bookmarks, the video script) → new pages
+# Old page URLs redirect to the current pages so old bookmarks still work
 @app.route('/zones')
 def zones_page():
     return redirect('/')
@@ -182,7 +179,7 @@ def items_page():
 
 @app.route('/api/snap/<int:cam_id>', methods=['POST'])
 def api_snap(cam_id):
-    """Dashboard "Refresh photo": ask the camera for an immediate frame (same as Telegram /snap)."""
+    """For the "Refresh photo" button. Asks the camera over MQTT for a frame right now, like Telegram /snap."""
     from server import mqtt_bridge
     mqtt_bridge.send_cam_command(cam_id, {"snap": True})
     return jsonify({"ok": True})
@@ -198,7 +195,8 @@ def serve_frame(filename):
 # API: zone management (dashboard zones editor)
 # ============================================================
 def _zone_payload(data, partial=False):
-    """Validate/clean zone JSON from the editor. Coords are normalized 0-1."""
+    """Checks and cleans up zone JSON from the editor. Coordinates are normalized to 0-1.
+    With partial=True only the fields that were sent get checked."""
     out = {}
     if 'name' in data or not partial:
         name = str(data.get('name', '')).strip()
@@ -227,7 +225,7 @@ def get_vocab():
 
 @app.route('/api/zones', methods=['GET'])
 def get_zones():
-    """Zones (optionally for one camera) with their latest state and baseline info."""
+    """Lists the zones (all of them, or one camera's) with their latest items and baseline frame."""
     cam_id = request.args.get('cam_id', type=int)
     from server.db import get_db
     db = get_db()
@@ -284,7 +282,7 @@ def update_zone(zone_id):
     db.commit()
     db.close()
     if 'x' in z:
-        zones.recalibrate(zone_id)   # moved/resized → old baseline crop no longer matches
+        zones.recalibrate(zone_id)   # zone moved or resized, so the old baseline crop doesn't line up anymore
     return jsonify({"ok": True})
 
 
@@ -294,7 +292,7 @@ def delete_zone(zone_id):
     db = get_db()
     db.execute("DELETE FROM baselines WHERE zone_id=?", (zone_id,))
     db.execute("DELETE FROM zone_states WHERE zone_id=?", (zone_id,))
-    db.execute("UPDATE events SET zone_id=NULL WHERE zone_id=?", (zone_id,))   # keep history
+    db.execute("UPDATE events SET zone_id=NULL WHERE zone_id=?", (zone_id,))   # keep the events, just unlink them from the zone
     db.execute("DELETE FROM zones WHERE id=?", (zone_id,))
     db.commit()
     db.close()
@@ -304,7 +302,8 @@ def delete_zone(zone_id):
 
 @app.route('/api/recalibrate', methods=['POST'])
 def api_recalibrate():
-    """Reset baselines (one zone, or all + tell cameras to re-take their reference frame)."""
+    """Resets the baseline for one zone. With no zone_id it resets all of them and also tells every
+    camera to take a new reference frame."""
     data = request.get_json(silent=True) or {}
     from server import zones, mqtt_bridge
     zone_id = data.get('zone_id')
@@ -317,7 +316,7 @@ def api_recalibrate():
 
 @app.route('/api/latest_frame', methods=['GET'])
 def latest_frame():
-    """Latest frame for a camera/preset (zones editor background)."""
+    """Newest frame for a camera and preset, used as the zone editor background."""
     cam_id = request.args.get('cam_id', type=int)
     preset = request.args.get('preset', 0, type=int)
     from server.db import get_db
@@ -339,10 +338,10 @@ def latest_frame():
 def get_events():
     limit = request.args.get('limit', 50, type=int)
     event_type = request.args.get('type')
-    types = [t for t in request.args.get('types', '').split(',') if t]    # several types at once (History filters)
+    types = [t for t in request.args.get('types', '').split(',') if t]    # comma-separated list, used by the History filters
     item = request.args.get('item')
     cam = request.args.get('cam', type=int)
-    before = request.args.get('before', type=float)      # paging: "load older"
+    before = request.args.get('before', type=float)      # for paging with the "Show older" button
     from server.db import get_db
     db = get_db()
     where, args = [], []
@@ -367,7 +366,7 @@ def get_events():
         e = dict(r)
         e['details'] = json.loads(e['details'] or '{}')
         e['frame_url'] = f"/frames/{os.path.basename(e.pop('frame_path'))}" if e.get('frame_path') else None
-        # Where it happened, in the user's words: the camera's name ("desk"), never a zone id
+        # Say where it happened by name (like "desk") instead of a zone id. Falls back to camN when the event has no zone.
         cam_id = e['details'].get('cam_id')
         e['where'] = e.pop('zone_name') or (f"cam{cam_id}" if cam_id else None)
         out.append(e)
@@ -375,9 +374,9 @@ def get_events():
 
 
 # ============================================================
-# API: live view (polled by the dashboard every second)
+# API: live view (the Home page polls this every 2 s)
 # ============================================================
-ONLINE_WINDOW_S = 30   # camera counts as online if heard from (HTTP or MQTT) within this
+ONLINE_WINDOW_S = 30   # a camera is online if we heard from it (HTTP or MQTT) in the last 30 s
 
 
 @app.route('/api/live', methods=['GET'])
@@ -390,7 +389,7 @@ def api_live():
     out = []
     for cam in db.execute("SELECT * FROM cameras ORDER BY id").fetchall():
         cam = dict(cam)
-        # Prefer the latest frame YOLO has finished with, so boxes match the image
+        # Use the newest frame YOLO is done with so the boxes match the picture, else just the newest frame
         row = db.execute(
             "SELECT * FROM frames WHERE cam_id=? AND yolo_json != '{}' ORDER BY ts DESC LIMIT 1",
             (cam['id'],)).fetchone() or db.execute(
@@ -403,7 +402,7 @@ def api_live():
                 "id": row['id'], "url": f"/frames/{os.path.basename(row['path'])}",
                 "ts": row['ts'], "kind": row['kind'], "preset": row['preset'],
                 "person_present": bool(row['person_present']),
-                # person boxes only (older frames may still hold YOLO's other, unreliable classes)
+                # only person boxes. Older frames can still have other YOLO classes, which weren't reliable.
                 "detections": [d for d in yolo.get('detections', []) if d.get('class') == 'person'],
                 "img_w": yolo.get('img_w'), "img_h": yolo.get('img_h'),
                 "inference_ms": yolo.get('inference_ms'),
@@ -439,7 +438,7 @@ def api_live():
 
 @app.route('/api/away', methods=['GET', 'POST'])
 def api_away():
-    """GET → presence/away status. POST {"away": true|false} → manual toggle (dashboard button)."""
+    """GET returns the presence/away status. POST {"away": true or false} sets it by hand (the dashboard button)."""
     from server import rules
     if request.method == 'POST':
         body = request.get_json(silent=True) or {}

@@ -1,21 +1,20 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
-"""Simulated camera node. Speaks the exact same HTTP + MQTT protocol as the ESP32 firmware, so the
-server can be built and tested before (or without) hardware. (Merged from both partners' versions.)
+"""Fake camera node for testing. It uses the same HTTP and MQTT protocol as the ESP32 firmware, so we
+could build and test the server before the hardware worked, or without it.
 
-Sources:   (default)           laptop webcam via OpenCV (--webcam N picks the device)
-           --folder imgs/      loop over JPEGs in a folder
-           --test-pattern      generated image, no camera needed
-Modes:     --mode periodic     POST every --interval s as --kind (default settled)
-           --mode change       same IDLE -> MOTION -> SETTLING state machine as the M4 firmware
-                               (start / during <=1fps / settled), on an 80x60 grayscale diff
-MQTT:      subscribes to home/cam/{id}/cmd and answers {"snap":true} with an immediate kind=snap
-           frame (Telegram /snap); publishes home/cam/{id}/status every 10 s like the firmware.
+Images come from the laptop webcam by default (--webcam N picks which one), a folder of images
+(--folder), or a generated test pattern (--test-pattern).
+--mode periodic posts a frame every --interval seconds with X-Kind set to --kind (settled by default).
+--mode change runs the same IDLE, MOTION, SETTLING state machine as the firmware on an 80x60 grayscale
+diff, and sends start, during (at most 1 fps) and settled frames.
+Over MQTT it listens on home/cam/{id}/cmd and answers {"snap":true} with a snap frame right away (for
+Telegram /snap). It also publishes home/cam/{id}/status every 10 s like the firmware.
 
 Examples:
-  python tools/fake_cam.py --cam 3 --mode change                 # webcam, realistic motion/settle
+  python tools/fake_cam.py --cam 3 --mode change                 # webcam with motion/settle detection
   python tools/fake_cam.py --cam 2 --folder samples/ --interval 2
   python tools/fake_cam.py --cam 2 --test-pattern --single       # one frame, no camera
-  python tools/fake_cam.py --cam 2 --interval 3600               # idle; only sends when /snap asks
+  python tools/fake_cam.py --cam 2 --interval 3600               # idle, only sends when /snap asks
 """
 
 import argparse
@@ -39,11 +38,11 @@ except ImportError:
 MQTT_BROKER = os.getenv('MQTT_BROKER', 'localhost')
 MQTT_PORT = int(os.getenv('MQTT_PORT', 1883))
 
-# Same defaults as firmware config.h — keep in sync
-PIXEL_DELTA = 25      # per-pixel abs diff (0..255) to count as "changed"
-CHANGE_FRAC = 0.07    # fraction of changed pixels => motion
-SETTLE_S = 2.0        # quiet this long => settled
-DURING_MIN_S = 1.0    # at most 1 fps "during" frames
+# Same defaults as the firmware's config.h, so keep them in sync
+PIXEL_DELTA = 25      # a pixel counts as changed if its abs diff (0-255) is above this
+CHANGE_FRAC = 0.07    # motion if more than this fraction of pixels changed
+SETTLE_S = 2.0        # settled after this many seconds without motion
+DURING_MIN_S = 1.0    # send "during" frames at most once a second
 
 
 # ---------------------------------------------------------------- image sources (BGR numpy)
@@ -122,7 +121,7 @@ class Cam:
         except requests.RequestException as e:
             print(f"{time.strftime('%H:%M:%S')} POST failed: {e}", flush=True)
 
-    # --- MQTT: commands in, status heartbeat out (like the firmware)
+    # --- MQTT: take commands in and send a status heartbeat out, like the firmware
     def start_mqtt(self):
         if not HAS_MQTT or self.args.no_mqtt:
             return
@@ -141,7 +140,7 @@ class Cam:
             print(f"[fake_cam] Command: {cmd}", flush=True)
             if cmd.get("snap"):
                 self.snap_requested.set()
-            # goto / patrol / recalibrate / threshold: nothing to do on a fake camera
+            # goto, patrol, recalibrate and threshold don't do anything on a fake camera
 
         try:
             c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
@@ -172,7 +171,7 @@ def run_periodic(cam, args):
         cam.post(img, kind)
         if args.single:
             return
-        cam.snap_requested.wait(args.interval)   # sleep, but wake immediately on a snap command
+        cam.snap_requested.wait(args.interval)   # sleep, but wake up right away if a snap command comes in
 
 
 def run_change(cam, args):
@@ -201,7 +200,7 @@ def run_change(cam, args):
                 if now - last_change >= SETTLE_S:
                     state = "IDLE"
                     cam.post(img, "settled")
-        time.sleep(0.1)  # ~10 fps capture, like the ESP32 loop
+        time.sleep(0.1)  # about 10 fps capture, like the ESP32 loop
 
 
 if __name__ == "__main__":
@@ -220,7 +219,7 @@ if __name__ == "__main__":
 
     c = Cam(a)
     c.start_mqtt()
-    print(f"[fake_cam] cam={a.cam} mode={a.mode} → {c.url}", flush=True)
+    print(f"[fake_cam] cam={a.cam} mode={a.mode} sending to {c.url}", flush=True)
     try:
         (run_change if a.mode == "change" else run_periodic)(c, a)
     except KeyboardInterrupt:

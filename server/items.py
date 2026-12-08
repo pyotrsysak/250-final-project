@@ -1,15 +1,14 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
-"""What the system knows about each item: where it is now, when it came and went.
+"""What the system knows about each item, like where it is now and when it showed up or left.
 
-Used by the Telegram bot (questions like "where are my keys?", /where) and the forgotten-item rules.
-The facts come from SQLite only:
-  zone_states  what each camera lists right now (its latest row)
-  events       item_added / item_removed history (when things were brought into view or taken)
-Claude only turns a free-text question into (intent, item, camera) (llm.parse_question); it never
-supplies the answer, so it can't invent where something is.
+The Telegram bot uses this for questions like "where are my keys?" and /where, and the rules use it for
+forgotten items. All the answers come from SQLite. zone_states has what each camera sees right now and
+events has the item_added and item_removed history. Claude only turns a free-text question into an
+intent, item and camera (llm.parse_question). It never supplies the answer, so it can't make up where
+something is.
 
-Core items (settings key 'core_items', default wallet / keys / id card): every camera reminds you
-about them when you leave, on top of that camera's own list (zones.take_with_items).
+Core items (wallet, keys and id card by default) get reminded about by every camera when you leave, on
+top of each camera's own take-with list.
 """
 
 import json
@@ -19,8 +18,8 @@ from server.db import get_db
 from server.llm import normalize_item
 
 DEFAULT_CORE = ["wallet", "keys", "id card"]
-ANY_ITEM = "anything"          # a camera's take-with wildcard: remind about any object on it
-ONLINE_WINDOW_S = 30           # same as app.py / rules.py: heard from within this → online
+ANY_ITEM = "anything"          # take-with wildcard that means remind about any object on the camera
+ONLINE_WINDOW_S = 30           # online if heard from within this many seconds (same as app.py and rules.py)
 
 
 # ------------------------------------------------------------------ core items / reminder lists
@@ -43,19 +42,19 @@ def set_core(items):
 
 
 def reminders_for(take_with, core):
-    """A camera's reminder rule → (anything?, set of item names). take_with: JSON text or list."""
+    """Turns a camera's take-with list into (anything?, set of item names). take_with can be JSON text or a list."""
     tw = json.loads(take_with or "[]") if isinstance(take_with, str) else list(take_with or [])
     return ANY_ITEM in tw, set(core) | {i for i in tw if i != ANY_ITEM}
 
 
 # ------------------------------------------------------------------ helpers
 def place(name):
-    """'desk' → 'the desk', 'cam3' → 'cam3' (reads naturally in "on the desk" / "on cam3")."""
+    """Adds "the" so a name reads naturally, like "on the desk". Names like cam3 stay as they are."""
     return name if name.lower().startswith("cam") else f"the {name}"
 
 
 def cameras(db):
-    """One entry per camera view: its name, online state and what it lists right now."""
+    """One entry per camera view with its name, whether it's online and what it sees right now."""
     now = time.time()
     rows = db.execute("""
         SELECT z.id AS zone_id, z.cam_id, z.preset, z.name, z.take_with_items, c.last_seen,
@@ -84,7 +83,7 @@ def known_items(db):
 
 
 def resolve(word, db):
-    """User's word → the name the system uses ('key' → 'keys', 'id' → 'id card' if that's been seen)."""
+    """Maps the user's word to the name the system uses, like 'key' to 'keys' or 'id' to 'id card' if that's been seen."""
     n = normalize_item(word)
     known = known_items(db)
     if n in known:
@@ -104,7 +103,7 @@ def _event(db, item, etype, zone_id=None):
 
 
 def _last_visible(db, item):
-    """The most recent moment any camera listed the item: (zone_id, ts, frame path)."""
+    """The last time any camera listed the item, with its zone, time and frame path."""
     r = db.execute("""SELECT s.zone_id, s.ts, z.name AS where_name, f.path FROM zone_states s
                       JOIN zones z ON z.id = s.zone_id LEFT JOIN frames f ON f.id = s.frame_id
                       WHERE s.items LIKE ? ORDER BY s.ts DESC LIMIT 1""", (f'%{json.dumps(item)}%',)).fetchone()

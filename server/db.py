@@ -8,15 +8,15 @@ from dotenv import load_dotenv
 load_dotenv()
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-# Relative paths are from the project root; override with DB_PATH in .env (e.g. a scratch DB for testing)
+# Path is relative to the project root. Set DB_PATH in .env to use another DB, like a scratch one for testing.
 DB_PATH = os.path.join(ROOT, os.getenv('DB_PATH', 'home_monitor.db'))
 SCHEMA_PATH = os.path.join(os.path.dirname(__file__), 'schema.sql')
 
 
 def get_db():
-    """Return a new SQLite connection with row factory.
+    """Returns a new SQLite connection where rows can be read by column name.
 
-    One connection per call (Flask threads + worker threads each get their own).
+    Every call opens its own connection, so Flask threads and worker threads each get their own.
     WAL mode lets the dashboard read while the YOLO worker writes.
     """
     conn = sqlite3.connect(DB_PATH, timeout=10)
@@ -27,7 +27,7 @@ def get_db():
 
 
 def init_db():
-    """Initialize the database from schema.sql (idempotent)."""
+    """Creates the tables from schema.sql. Safe to run more than once."""
     conn = get_db()
     with open(SCHEMA_PATH, 'r') as f:
         conn.executescript(f.read())
@@ -36,13 +36,13 @@ def init_db():
     print(f"[db] Initialized database at {os.path.abspath(DB_PATH)}")
 
 
-# Columns added after M0. CREATE TABLE IF NOT EXISTS won't add them to an old DB, so do it here.
+# Columns we added later. CREATE TABLE IF NOT EXISTS won't add them to an old DB, so we add them here.
 _ADDED_COLUMNS = [
     ("cameras", "captured", "INTEGER DEFAULT 0"),
     ("cameras", "sent", "INTEGER DEFAULT 0"),
     ("cameras", "uptime", "INTEGER"),
     ("cameras", "heap", "INTEGER"),
-    ("zones", "calib_frame_id", "INTEGER"),   # the calibrated (empty) background frame of the zone
+    ("zones", "calib_frame_id", "INTEGER"),   # the zone's empty background frame from calibration
 ]
 
 
@@ -52,13 +52,13 @@ def _migrate(conn):
         if col not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
             if (table, col) == ("zones", "calib_frame_id"):
-                # Switching to the calibration model: existing zones alert on anything new by default
+                # Old zones moving to calibration mode alert on anything new by default
                 conn.execute("""UPDATE zones SET take_with_items='["anything"]'""")
     conn.commit()
 
 
 def record_metric(name, value, ts=None, db=None):
-    """Append one metric sample, e.g. record_metric('yolo_ms', 42.0)."""
+    """Adds one metric sample, like record_metric('yolo_ms', 42.0)."""
     own = db is None
     if own:
         db = get_db()

@@ -1,6 +1,6 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-"""Draw YOLO boxes + zone rectangles onto a frame → JPEG bytes (for Telegram photos)."""
+"""Draws YOLO boxes and zone rectangles on a frame and returns JPEG bytes for the Telegram photos."""
 
 import io
 from PIL import Image, ImageDraw, ImageFont
@@ -11,11 +11,11 @@ ZONE = (255, 212, 59)
 
 
 def annotate(image_path, detections=(), zones=(), highlight_zone_id=None, crop_zone=None):
-    """Return annotated JPEG bytes.
+    """Returns the annotated image as JPEG bytes.
 
-    detections: YOLO dicts with pixel "bbox" + "class"
-    zones:      zone rows (normalized x, y, w, h, name)
-    crop_zone:  if given, return only that zone (with a little margin) — used for item alerts
+    detections are YOLO dicts with a pixel "bbox" and a "class".
+    zones are zone rows with normalized x, y, w, h and a name.
+    If crop_zone is given, only that zone is returned with a small margin. Item alerts and /snap of a zone use this.
     """
     img = Image.open(image_path).convert("RGB")
     W, H = img.size
@@ -29,7 +29,7 @@ def annotate(image_path, detections=(), zones=(), highlight_zone_id=None, crop_z
 
     for z in zones:
         if z['x'] <= 0.01 and z['y'] <= 0.01 and z['w'] >= 0.98 and z['h'] >= 0.98:
-            continue   # full-frame zone (the default): a box around the whole photo adds nothing
+            continue   # skip the default full-frame zone, a box around the whole photo doesn't help
         box = [z['x'] * W, z['y'] * H, (z['x'] + z['w']) * W, (z['y'] + z['h']) * H]
         width = lw * 2 if z.get('id') == highlight_zone_id else lw
         d.rectangle(box, outline=ZONE, width=width)

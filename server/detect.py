@@ -1,18 +1,15 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-"""YOLOv8n wrapper (pretrained COCO, no training).
+"""YOLOv8n wrapper using the pretrained COCO model, no training.
 
-YOLO is a fast, free HINT, not the authority:
-  "detections" = person boxes only → occlusion, auto-departure, "person" wording on motion alerts,
-                 the boxes drawn on the dashboard / Telegram photos.
-  "hints"      = every other COCO class it thinks it sees → passed to the vision LLM (zones.py/llm.py)
-                 for objects inside a zone, explicitly marked as unreliable. Never shown or acted on
-                 by themselves.
+We only trust YOLO for people. The "detections" list has just the person boxes, which we use for occlusion,
+auto-departure, the wording of motion alerts and the boxes drawn on the dashboard and Telegram photos.
+Every other class goes into "hints", which get passed to the LLM for objects inside a zone and are marked
+as unreliable. Hints are never shown or acted on by themselves.
 
-Why: on our low-res, washed-out home-camera frames its object labels were mostly wrong (a pull-up
-bar came back as "clock 0.42", a person as "cat"). YOLO can only ever answer with one of its 80
-labels, so anything it doesn't know becomes the nearest wrong one. Item recognition (keys, wallet,
-phone, ...) is the LLM's job; a YOLO guess can only point it at something to double-check.
+We did this because on our low-res, washed-out frames YOLO's object labels were mostly wrong (a pull-up bar
+came back as "clock 0.42"). It can only answer with one of its 80 labels, so anything it doesn't know turns
+into the closest wrong one. Recognizing items like keys or a wallet is the LLM's job.
 """
 
 import os
@@ -23,11 +20,11 @@ log = logging.getLogger(__name__)
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
-# --- Config (override in .env) ---
+# Config, can be overridden in .env
 MODEL_PATH = os.getenv('YOLO_MODEL', os.path.join(ROOT, 'yolov8n.pt'))  # auto-downloads on first run
 CONF_THRESH = float(os.getenv('YOLO_CONF', 0.35))     # drop low-confidence boxes
-DEVICE = os.getenv('YOLO_DEVICE', 'cpu')              # 'cpu' is safest on macOS; 'mps' may be faster
-IMG_SIZE = int(os.getenv('YOLO_IMGSZ', 640))
+DEVICE = os.getenv('YOLO_DEVICE', 'cpu')              # cpu is the safest on macOS, mps might be faster
+IMG_SIZE = int(os.getenv('YOLO_IMGSZ', 640))          # input size YOLO resizes to (px)
 
 _model = None
 
@@ -53,14 +50,14 @@ def warmup():
 
 
 def run_yolo(image_path):
-    """Run YOLOv8n on an image file.
+    """Runs YOLOv8n on an image file.
 
     Returns:
         {
             "person_present": bool,
             "detections": [{"class": "person", "confidence": float,
                             "bbox": [x1,y1,x2,y2] (pixels), "bbox_n": [x1,y1,x2,y2] (0-1)}],
-            "hints": [same shape, every non-person class: unreliable, only fed to the LLM],
+            "hints": [same shape, every other class, only passed to the LLM],
             "img_w": int, "img_h": int,
             "inference_ms": float
         }
@@ -90,7 +87,7 @@ def run_yolo(image_path):
                 person_present = True
 
     summary = ", ".join(f"{d['class']}({d['confidence']:.2f})" for d in detections + hints) or "nothing"
-    log.info(f"[detect] {inference_ms:.0f}ms person={person_present} → {summary}")
+    log.info(f"[detect] {inference_ms:.0f}ms person={person_present}: {summary}")
     return {
         "person_present": person_present,
         "detections": detections,

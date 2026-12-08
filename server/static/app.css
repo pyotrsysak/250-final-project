@@ -1,5 +1,5 @@
 /* Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team. */
-/* Design tokens: every color comes from here; dark mode follows the OS. */
+/* Colors and sizes used by the whole dashboard. Dark mode follows the OS setting. */
 :root {
     --bg: #f4f5f7; --surface: #ffffff; --surface-2: #f1f3f6; --border: #e2e5ea; --border-strong: #cfd4dc;
     --text: #15181e; --text-2: #555d6b; --text-3: #8a919e;

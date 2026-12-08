@@ -1,13 +1,13 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
-"""Print the measured numbers for the write-up (from the metrics, events and trials tables).
+"""Prints the measured numbers for the write-up, using the metrics, events and trials tables.
 
 Usage:
   venv/bin/python tools/metrics_report.py              # all time
   venv/bin/python tools/metrics_report.py --hours 24   # last 24 h only
-  venv/bin/python tools/metrics_report.py --md         # Markdown table, paste into the write-up
+  venv/bin/python tools/metrics_report.py --md         # Markdown table to paste into the write-up
 
-Medians and p95 rather than means: one stuck Claude call (minutes, laptop asleep) would otherwise
-dominate the average.
+We report medians and p95 instead of means because one stuck Claude call (minutes long, when the
+laptop was asleep) would throw off the average.
 """
 
 import argparse
@@ -31,7 +31,7 @@ def stats(vals):
 
 def fmt_ms(x):
     if x is None:
-        return "–"
+        return "-"
     return f"{x:.0f} ms" if x < 1000 else f"{x / 1000:.2f} s"
 
 
@@ -72,7 +72,7 @@ def main():
 
     rows = [   # (what, value, how it was measured)
         ("Frames filtered on the cameras",
-         f"{100 * (1 - sent / captured):.1f}% ({sent:,} sent / {captured:,} captured)" if captured else "–",
+         f"{100 * (1 - sent / captured):.1f}% ({sent:,} sent / {captured:,} captured)" if captured else "-",
          "ESP32 counters since boot (X-Captured / X-Sent)"),
         ("Frames received by the server", f"{frames:,}", ", ".join(f"{k} {v}" for k, v in sorted(kinds.items()))),
         ("Still frames pixel-checked (zone gate)", f"{checked:,}", "96×72 gray diff vs last checked frame"),
@@ -83,8 +83,8 @@ def main():
          f"in p95 {tin['p95'] or 0:.0f}"),
         ("YOLOv8n per frame (laptop CPU/MPS)", f"median {fmt_ms(yolo['median'])}, p95 {fmt_ms(yolo['p95'])}",
          f"n={yolo['n']}"),
-        ("Frame → processed lag", f"median {fmt_ms(lag['median'])}, p95 {fmt_ms(lag['p95'])}", "receive → YOLO done"),
-        ("Alert latency (event → Telegram delivered)", f"median {fmt_ms(alert['median'])}, p95 {fmt_ms(alert['p95'])}",
+        ("Frame to processed lag", f"median {fmt_ms(lag['median'])}, p95 {fmt_ms(lag['p95'])}", "receive to YOLO done"),
+        ("Alert latency (event to Telegram delivered)", f"median {fmt_ms(alert['median'])}, p95 {fmt_ms(alert['p95'])}",
          f"n={alert['n']}"),
         ("/snap round trip", f"median {fmt_ms(snap['median'])}", f"n={snap['n']}"),
         ("Events logged", f"{sum(events.values()):,}", ", ".join(f"{k} {v}" for k, v in sorted(events.items()))),
@@ -93,8 +93,8 @@ def main():
     ]
 
     acc = []
-    for act, label in (("add", "Item placed → listed"), ("remove", "Item removed → unlisted"),
-                       ("none", "Hand in, no change → no event")):
+    for act, label in (("add", "Item placed, then listed"), ("remove", "Item removed, then unlisted"),
+                       ("none", "Hand in, no change, no event")):
         rs = [t for t in trials if t["action"] == act]
         if rs:
             ok = sum(t["correct"] for t in rs)

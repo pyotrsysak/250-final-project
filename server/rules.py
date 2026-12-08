@@ -1,27 +1,18 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-"""Rules engine: presence, departure, away mode, forgotten items, intrusion, cooldowns (CLAUDE.md §6.5).
+"""Rules for leaving home, away mode, forgotten items, intrusion and alert cooldowns.
 
-"Log everything, push only what matters": every rule writes an event to SQLite (and MQTT); only
-these push a Telegram alert: forgotten item on departure, motion while away (intrusion), item removed
-while away, laptop unplugged / low battery while away.
+Every rule logs an event to SQLite and MQTT, but only a few send a Telegram alert. Those are forgotten
+items when you leave, motion while you're away, an item taken while you're away, and the laptop getting
+unplugged or low on battery while you're away. Intrusion is any motion frame from a camera while away.
+YOLO seeing a person only changes the wording of the alert. Forgotten-item reminders go out once per
+item every time you leave, and other alerts are limited to once per ALERT_COOLDOWN_SECONDS.
 
-Intrusion = any camera reports MOTION (a start/during frame from its on-device change detection)
-while away. It doesn't depend on YOLO recognizing a person; a YOLO person box only makes the alert
-text more specific. Departure is usually triggered with /away or the dashboard button (that also
-runs the forgotten-item check); the automatic version below needs a camera that can see people.
-Forgotten-item reminders: once per item per departure (every time you leave). Other alerts: each
-(type, zone/cam, item) at most once per ALERT_COOLDOWN_SECONDS.
-
-Presence / departure — why it is NOT just "no person for N seconds":
-  Cameras only send frames when something moves. Someone sitting still at the desk produces no
-  frames, so a plain timer would declare a departure. Instead we keep each camera's *latest view*
-  (did its last processed frame contain a person?). The house counts as empty only when every
-  online camera's latest view is person-free, and departure fires once that has held for
-  DEPARTURE_SECONDS. Sitting still → the latest view still shows you → no false departure.
-
-State machine:  (empty) --person seen--> PRESENT --all views clear--> CLEARING --N s--> AWAY
-                CLEARING --person seen--> PRESENT;  AWAY --/home or dashboard--> (empty, re-arms)
+Departure usually comes from phone location (location.py), /away, or the dashboard button. There's also
+a camera-based version that's off by default. Cameras only send frames when something moves, so a plain
+"no person for N seconds" timer would fire while you sit still at the desk. Instead we remember whether
+each camera's last frame had a person in it, and only count the house as empty once every online
+camera's last frame has been clear for DEPARTURE_SECONDS.
 """
 
 import os
@@ -35,35 +26,34 @@ from server.db import get_db
 
 log = logging.getLogger(__name__)
 
-# --- Configuration (.env) ---
-# Departure normally comes from phone location (location.py). Camera-based departure ("no person on
-# any camera for DEPARTURE_SECONDS") is OFF by default: our cameras sit right on the surfaces they
-# watch and never see anyone walk out, so "no person" only meant "nobody's hand on the desk".
+# Settings (.env)
+# Camera-based departure is off by default. Our cameras sit right on the surfaces they watch and never
+# see anyone walk out, so "no person" really just meant nobody's hand was on the desk.
 AUTO_DEPARTURE_CAMERAS = os.getenv('AUTO_DEPARTURE_CAMERAS', '0') == '1'
-DEPARTURE_TIMEOUT_S = float(os.getenv('DEPARTURE_SECONDS', 20))   # all views clear this long → departure
+DEPARTURE_TIMEOUT_S = float(os.getenv('DEPARTURE_SECONDS', 20))   # every camera clear this long counts as leaving
 COOLDOWN_S = float(os.getenv('ALERT_COOLDOWN_SECONDS', 300))      # same alert at most once per 5 min
-INTRUSION_MIN_CONF = float(os.getenv('INTRUSION_MIN_CONF', 0.5))  # YOLO person conf to say "person" (vs "motion")
-MOTION_KINDS = ("start", "during")   # frames the camera only sends when its change detection fired
-SETTLE_WAIT_MAX_S = float(os.getenv('SETTLE_WAIT_MAX_S', 30))     # after departure, wait this long at most for zones
+INTRUSION_MIN_CONF = float(os.getenv('INTRUSION_MIN_CONF', 0.5))  # YOLO confidence needed to say "person" instead of "motion"
+MOTION_KINDS = ("start", "during")   # frames a camera only sends when it detects motion
+SETTLE_WAIT_MAX_S = float(os.getenv('SETTLE_WAIT_MAX_S', 30))     # after leaving, wait at most this long for zones to finish
 BATTERY_LOW_PCT = float(os.getenv('BATTERY_LOW_PCT', 20))
-# After a *manual* /away the user is usually still walking out the door: don't flag them as an
-# intruder (or their grabbing keys as "item removed") for this long. Location/camera departure needs
-# no grace: you're already 150 m away, or every camera has been empty for DEPARTURE_SECONDS.
+# After a manual /away you're usually still walking out the door, so for this long we don't treat you
+# as an intruder or count the keys you grab as removed. Location and camera departures don't need this
+# because by then you're already outside the home radius or every camera has been empty for a while.
 MANUAL_AWAY_GRACE_S = float(os.getenv('MANUAL_AWAY_GRACE_S', 30))
-ONLINE_WINDOW_S = 30          # camera counts as online if heard from (HTTP or MQTT) within this
+ONLINE_WINDOW_S = 30          # a camera is online if we heard from it (HTTP or MQTT) within this many seconds
 TICK_S = 1.0
 
-# --- State (guarded by _lock) ---
+# State, guarded by _lock
 _lock = threading.RLock()
 _away_mode = False
 _away_since = None
-_armed_at = None              # away-mode alerts (intrusion, item removed) only for frames after this
+_armed_at = None              # away alerts only count frames captured after this time
 _trip_reminded = set()        # (zone_id, item) already reminded about since the last departure
 _present = False              # someone has been seen since we last went away
 _last_person_seen = 0.0
-_all_clear_since = None       # when every online camera's latest view first became person-free
-_cam_view = {}                # cam_id -> {"ts", "person", "kind", "frame_id"}
-_cooldowns = {}               # (type, key, item) → last alert ts
+_all_clear_since = None       # when every online camera's last frame first had nobody in it
+_cam_view = {}                # per camera, its last frame as {"ts", "person", "kind", "frame_id"}
+_cooldowns = {}               # last alert time for each (type, key, item)
 _last_plugged = None
 _worker = None
 
@@ -74,8 +64,8 @@ def is_away():
 
 
 def status():
-    """Snapshot for the dashboard / Telegram /status."""
-    loc = _location_status()           # outside _lock: it reads the DB
+    """Snapshot for the dashboard and Telegram /status."""
+    loc = _location_status()           # called outside _lock because it reads the DB
     with _lock:
         now = time.time()
         clear_for = now - _all_clear_since if _all_clear_since else None
@@ -97,13 +87,13 @@ def _location_status():
     try:
         from server import location
         return location.status()
-    except Exception as e:                      # never let the dashboard break over this
+    except Exception as e:                      # don't let the dashboard break over this
         log.warning(f"[rules] location status failed: {e}")
         return None
 
 
 def set_away(away, manual=True):
-    """Manual toggle (Telegram /away /home, dashboard button)."""
+    """Manual toggle from Telegram /away and /home or the dashboard button."""
     if away:
         go_away(reason="manual" if manual else "departure")
     else:
@@ -122,7 +112,7 @@ def go_home(reason="manual"):
 
 
 def go_away(reason="departure", t0=None, clear_for=None, extra=None):
-    """Enter away mode, then (in the background) check zones for forgotten take-with items."""
+    """Turn on away mode, then check the zones for forgotten items on a background thread."""
     global _away_mode, _away_since, _armed_at, _present, _all_clear_since
     t0 = t0 or time.time()
     with _lock:
@@ -143,7 +133,7 @@ def go_away(reason="departure", t0=None, clear_for=None, extra=None):
 def on_frame(frame, yolo):
     """Called by the YOLO pipeline for every processed frame."""
     global _present, _last_person_seen, _all_clear_since
-    yolo_ran = not (yolo.get("skipped") or yolo.get("error"))   # skipped → says nothing about presence
+    yolo_ran = not (yolo.get("skipped") or yolo.get("error"))   # a skipped frame tells us nothing about presence
     persons = [d for d in yolo.get("detections", []) if d["class"] == "person"] if yolo_ran else []
     newly_present = False
     with _lock:
@@ -159,26 +149,27 @@ def on_frame(frame, yolo):
         away, armed_at = _away_mode, _armed_at
     if newly_present:
         log_event('person_entered', frame_id=frame["id"], details={"cam_id": frame["cam_id"]})
-    # Intrusion: the camera saw motion while we're away (YOLO not required)
+    # Intrusion means a camera saw motion while we're away. YOLO doesn't have to see a person.
     if away and frame["ts"] > armed_at and frame["kind"] in MOTION_KINDS:
         best = max((d["confidence"] for d in persons), default=None)
         check_intrusion(frame, yolo, best)
 
 
 def on_item_removed(zone, item, frame, event_id):
-    """Called by zones.py after logging item_removed. While away → someone took something.
-    Only for items it reminds you about (core items + the camera's own list), or any item if it
-    watches "anything": a cup you don't care about disappearing isn't worth a push. (Logged either way.)"""
+    """zones.py calls this after logging item_removed. While away it means someone took something.
+    We only alert for items this camera reminds you about (core items plus its own list), or for any
+    item if it's set to "anything". A cup you don't care about going missing isn't worth a push.
+    The event is logged either way."""
     with _lock:
         away, armed_at = _away_mode, _armed_at
-    # Only frames captured after alerts were armed: an item the person took *as they left*
-    # is processed slightly after departure, but its frame predates it.
+    # Only frames captured after alerts were armed. If you grab something on your way out, that frame
+    # gets processed a little after departure but was taken before it.
     if not away or frame["ts"] <= armed_at:
         return
     from server import items as items_mod
     anything, watched = items_mod.reminders_for(zone.get("take_with_items"), items_mod.get_core())
     if not anything and item not in watched:
-        log.info(f"[rules] {item} removed from {zone['name']} while away, not a watched item → no alert")
+        log.info(f"[rules] {item} removed from {zone['name']} while away, not a watched item, no alert")
         return
     if _in_cooldown('item_removed', zone["id"], item):
         return
@@ -220,7 +211,7 @@ def check_departure():
             return False
         views = [_cam_view[c] for c in online if c in _cam_view]
         if not views:
-            return False                       # no live camera → can't tell; never guess a departure
+            return False                       # no online camera, so we can't tell and don't guess
         if any(v["person"] for v in views):
             _all_clear_since = None
             return False
@@ -239,7 +230,7 @@ def check_departure():
 
 
 def _wait_for_settle(t0):
-    """After departure, let the last settled frames get through YOLO + zone diffs (LLM) first."""
+    """After leaving, give the last settled frames time to get through YOLO and the zone checks."""
     from server import pipeline, zones
     deadline = t0 + SETTLE_WAIT_MAX_S
     while time.time() < deadline:
@@ -249,7 +240,7 @@ def _wait_for_settle(t0):
         if not pipeline.busy() and not zones.busy() and not moving:
             return True
         time.sleep(0.5)
-    log.warning("[rules] Zones didn't settle within %ss after departure — checking with what we have", SETTLE_WAIT_MAX_S)
+    log.warning("[rules] Zones didn't settle within %ss after departure, checking with what we have", SETTLE_WAIT_MAX_S)
     return False
 
 
@@ -262,13 +253,14 @@ def _after_departure(t0):
 
 
 def check_forgotten_items(t0=None):
-    """For each zone whose latest state still holds an item it reminds you about → one alert per zone.
-    Reminds about = core items (every camera) + the camera's own list; "anything" = any object on the
-    surface that wasn't there at calibration.
-    No 5-minute cooldown here (it silently swallowed a real reminder when we left twice in 4 minutes):
-    each departure reminds once per item; _trip_reminded only stops repeats within the same trip.
+    """Send one alert per zone that still has an item it reminds you about.
 
-    Returns list of (zone_name, [items]) that were alerted.
+    A zone reminds you about the core items plus its camera's own list, or about any object that wasn't
+    there at calibration if it's set to "anything". There's no 5 minute cooldown here because it ate a
+    real reminder when we left twice in 4 minutes. Each departure reminds once per item, and
+    _trip_reminded only stops repeats within the same trip.
+
+    Returns a list of (zone_name, [items]) that we alerted about.
     """
     from server import notify
     from server.annotate import annotate
@@ -281,7 +273,7 @@ def check_forgotten_items(t0=None):
     core = items_mod.get_core(db)
     for zone in zones:
         if zone['cam_id'] not in online:
-            # Its last known view could be hours old (cam unplugged overnight): never alert on stale data
+            # Its last frame could be hours old (like if it was unplugged overnight), so don't alert on it
             log.info(f"[rules] Forgotten-item check: skipping '{zone['name']}' (camera {zone['cam_id']} offline)")
             continue
         anything, reminds = items_mod.reminders_for(zone['take_with_items'], core)
@@ -290,15 +282,15 @@ def check_forgotten_items(t0=None):
         if not state:
             continue
         items = json.loads(state['items'])
-        # "anything": every object that isn't part of the calibrated background counts
+        # With "anything", every object that isn't in the calibration photo counts
         wanted = items if anything else [i for i in items if i in reminds]
         with _lock:
             left = [i for i in wanted if (zone['id'], i) not in _trip_reminded]
             _trip_reminded.update((zone['id'], i) for i in left)
         if not left:
             continue
-        # Photo: what the camera sees right now (its latest frame with nobody in it), cropped to the zone.
-        # Fall back to the zone's clean baseline, which can be hours old when nothing changed there.
+        # The photo is the camera's latest recent frame with nobody in it, cropped to the zone. If there
+        # isn't one, fall back to the zone's baseline, which can be hours old if nothing changed there.
         frame = db.execute("SELECT id, path FROM frames WHERE cam_id=? AND preset IS ? AND person_present=0 "
                            "AND ts > ? ORDER BY id DESC LIMIT 1",
                            (zone['cam_id'], zone['preset'], time.time() - ONLINE_WINDOW_S)).fetchone() \
@@ -322,8 +314,8 @@ def check_forgotten_items(t0=None):
 
 # ------------------------------------------------------------------ other alerts
 def check_intrusion(frame, yolo, person_conf=None):
-    """Away mode + motion on a camera → intrusion alert with the frame (cooldown per camera).
-    person_conf: best YOLO person confidence in the frame, if any (only changes the wording)."""
+    """Motion on a camera while away sends an intrusion alert with the frame. Cooldown is per camera.
+    person_conf is the best YOLO person confidence in the frame, if any. It only changes the wording."""
     cam_id = frame["cam_id"]
     if _in_cooldown('intrusion', cam_id, None):
         return False
@@ -343,7 +335,7 @@ def check_intrusion(frame, yolo, person_conf=None):
 
 
 def check_battery():
-    """Laptop (virtual sensor): unplugged or low battery while away → alert."""
+    """Laptop battery, our virtual sensor. Alerts if it gets unplugged or runs low while away."""
     global _last_plugged
     import psutil
     batt = psutil.sensors_battery()
@@ -387,8 +379,8 @@ def _set_cooldown(event_type, key, item):
 
 
 def log_event(event_type, zone_id=None, item=None, frame_id=None, details=None):
-    """Insert an event into SQLite ("log everything") and publish it on MQTT home/events.
-    Returns the new event id (used to mark it notified once an alert is delivered)."""
+    """Save an event to SQLite and publish it on MQTT home/events.
+    Returns the new event id, which is used to mark it notified once the alert goes out."""
     ts = time.time()
     db = get_db()
     cur = db.execute(

@@ -1,6 +1,6 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-"""Kasa smart plug control (optional, lowest priority)."""
+"""Kasa smart plug control. This is an optional extra."""
 
 import os
 import logging

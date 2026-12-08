@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-# One command for demo day: checks, keeps the Mac awake, starts Mosquitto + the server, opens the dashboard.
-# Usage: ./run_all.sh            (add --no-open to skip opening the browser)
-# Ctrl-C stops everything.
+# Starts everything for the demo. It runs a few checks, keeps the Mac awake, starts Mosquitto and the
+# server, and opens the dashboard.
+# Usage: ./run_all.sh   (add --no-open to skip opening the browser). Ctrl-C stops everything.
 
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -13,13 +13,14 @@ OPEN=1
 [ "$1" = "--no-open" ] && OPEN=0
 
 echo "=== Did I Forget It? ==="
-# --- checks that cost us time before ---
+# --- quick checks for problems that wasted our time before ---
 [ -f .env ] || echo "!! .env missing: copy .env.example to .env and add the Telegram + Claude keys."
 [ -x venv/bin/python ] || echo "!! venv missing: python3 -m venv venv && venv/bin/pip install -r requirements.txt"
-# Network: the cameras know the iPhone hotspot (and, if set in config.h, the home Wi-Fi, which they prefer).
-# The ESP32-S3 only does 2.4 GHz, and a Mac happily joins a 5 GHz hotspot, so "Mac is on the hotspot" isn't
-# enough. A printed warning scrolled away under the server log twice, so a 5 GHz hotspot now stops here.
-net_problem() {   # prints what's wrong and returns 0 (true) if the cameras can't reach this Mac
+# Network check. The cameras know the iPhone hotspot, plus the home Wi-Fi if it's set in config.h (they try
+# that one first). The ESP32-S3 only does 2.4 GHz but the Mac will join a 5 GHz hotspot just fine, so being on
+# the hotspot isn't enough. We missed the printed warning under the server log twice, so now a 5 GHz hotspot
+# stops the script here.
+net_problem() {   # returns 0 (true) and prints why if the cameras can't reach this Mac
     IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
     case "$IP" in
         172.20.10.*) ;;
@@ -36,7 +37,7 @@ net_problem() {   # prints what's wrong and returns 0 (true) if the cameras can'
             echo "   The Mac drops off and rejoins by itself (if not, rejoin it from the Wi-Fi menu)."
             return 0 ;;
     esac
-    echo "Wi-Fi: iPhone hotspot ($IP), ${BAND##*Channel: } — good for the cameras."
+    echo "Wi-Fi: iPhone hotspot ($IP), ${BAND##*Channel: }, good for the cameras."
     return 1
 }
 while net_problem; do
@@ -63,8 +64,8 @@ if [ "$OPEN" = 1 ]; then
       done ) &
 fi
 
-# 60 s after start, say which cameras have checked in (a camera that just got power needs ~20-40 s to boot,
-# join Wi-Fi and find the server), so a missing one is obvious instead of buried in the log.
+# 60 s after start, print which cameras have checked in so a missing one is easy to spot.
+# A camera that just got power takes about 20-40 s to boot, join Wi-Fi and find the server.
 ( sleep 60
   curl -s http://localhost:8000/api/cameras 2>/dev/null | venv/bin/python -c '
 import json, sys, time
@@ -75,6 +76,6 @@ print("\n=== Cameras online: " + (", ".join(on) or "NONE") + ("   offline: " + "
 if off: print("    offline = not powered, or it cannot see this network (hotspot: 2.4 GHz / Maximize Compatibility). Power-cycle it.\n")
 ' 2>/dev/null || true ) &
 
-# caffeinate -i: the Mac must not idle-sleep mid-demo (a sleeping laptop = cameras "offline",
-# Claude calls stuck for minutes). It lasts exactly as long as the server.
+# caffeinate -i keeps the Mac from idle-sleeping during the demo. If it sleeps, the cameras show offline
+# and Claude calls hang for minutes. It only lasts as long as the server is running.
 exec caffeinate -i ./run_server.sh

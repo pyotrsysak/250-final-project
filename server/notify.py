@@ -1,21 +1,18 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-"""Push alerts to Telegram ("push only what matters").
+"""Sends push alerts to Telegram. bot.py answers commands, and this file pushes alerts like a forgotten
+item or an intrusion. It can be called from any thread, like the YOLO worker, the rules engine or the command line.
 
-The bot (bot.py) *answers* commands. This module *pushes* alerts (forgotten item, intrusion,
-...) and can be called from any thread — the YOLO pipeline worker, the rules engine, a CLI.
-
-Why not go through the bot's Application? python-telegram-bot runs on its own asyncio loop in
-its own thread; calling into it from other threads is fiddly. Telegram's Bot API is plain HTTPS,
-so a small sender thread with `requests` is simpler and fully decoupled: a slow upload over a
-bad network never blocks YOLO or the rules engine.
+We don't go through the bot's Application because python-telegram-bot runs its own asyncio loop in another
+thread, and calling into it from other threads is messy. The Bot API is plain HTTPS, so a small sender thread
+using requests is easier. A slow upload on a bad network also never blocks YOLO or the rules.
 
 Usage:
     from server import notify
     notify.send_alert("You left your keys on the door tray", photo=jpeg_bytes_or_path,
                       event_id=42, t_origin=departure_ts)
 
-CLI test (no server needed):  python -m server.notify "hello from the server"
+Quick test without the server: python -m server.notify "hello from the server"
 """
 
 import os
@@ -35,7 +32,7 @@ BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 ALLOWED_IDS = {int(x) for x in os.getenv('TELEGRAM_ALLOWED_IDS', '').replace(' ', '').split(',')
                if x.lstrip('-').isdigit()}
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-SEND_TIMEOUT_S = 20
+SEND_TIMEOUT_S = 20   # timeout for each Telegram request (s)
 
 _q = queue.Queue()
 _worker = None
@@ -46,11 +43,11 @@ def enabled():
 
 
 def send_alert(text, photo=None, event_id=None, t_origin=None):
-    """Queue an alert to every allowlisted chat. Returns immediately.
+    """Queues an alert for every allowlisted chat and returns right away.
 
-    photo:    JPEG bytes or a file path (optional)
-    event_id: events.id (or a list of ids) to mark notified=1 once delivered (optional)
-    t_origin: when the triggering thing happened (e.g. departure ts) → alert latency metric
+    photo is JPEG bytes or a file path (optional).
+    event_id is an events.id or a list of ids to mark notified=1 once it's sent (optional).
+    t_origin is when the thing behind the alert happened, like the departure time. Used for the latency metric.
     """
     start()
     _q.put({"text": text, "photo": photo, "event_id": event_id,
@@ -63,7 +60,7 @@ def start():
         _worker = threading.Thread(target=_run, name="notify", daemon=True)
         _worker.start()
         if not enabled():
-            log.warning("[notify] TELEGRAM_BOT_TOKEN / TELEGRAM_ALLOWED_IDS not set — alerts will only be logged")
+            log.warning("[notify] TELEGRAM_BOT_TOKEN / TELEGRAM_ALLOWED_IDS not set, so alerts will only be logged")
 
 
 def _run():
@@ -111,7 +108,7 @@ def _deliver(alert):
         record_metric("alert_latency_ms", latency_ms, db=db)
         ids = alert["event_id"]
         ids = [ids] if isinstance(ids, int) else list(ids or [])
-        if ids:   # one alert can cover several events (e.g. "keys and wallet" on one zone)
+        if ids:   # one alert can cover several events, like "keys and wallet" on one zone
             db.execute(f"UPDATE events SET notified=1 WHERE id IN ({','.join('?' * len(ids))})", ids)
         db.commit()
         db.close()

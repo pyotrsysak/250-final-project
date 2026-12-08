@@ -1,36 +1,19 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-"""Zones: crops, clean baselines, occlusion handling, and item diffs (CLAUDE.md §6.4).
+"""Item tracking for each camera.
 
-ONE ZONE PER CAMERA = THE WHOLE FRAME. The OV3660 images are low quality, so each camera sits right
-next to the surface it watches (desk, nightstand, door tray) and the whole frame is the area of
-interest. Each camera (and each patrol preset of cam 1) gets one full-frame zone, created
-automatically; the user only names it ("desk") and ticks its take-with items in its Edit panel on the Home page.
-The zone table/logic stays general, so drawn sub-zones would still work.
+Each camera watches one surface, so the whole frame is the zone (cam 1 gets one per patrol preset).
+Zones are made automatically, and the user just names them and picks take-with items on the Home page.
+Each zone has a calibration photo of the empty surface, taken when you press Calibrate or from the
+first clean frame after a recalibrate.
 
-CALIBRATION MODEL. Each zone has a calibrated BACKGROUND frame (zones.calib_frame_id): the surface
-with nothing on it, captured when the user hits Calibrate in its Edit panel on the Home page (or the first clean frame
-after startup/recalibrate). The question we ask is "what is on this surface that is NOT part of the
-background?" -- any object, named or not, so a pen, a lighter or a mystery box all get flagged.
+For every still frame we skip the zone if YOLO is fairly sure a person is over it. Otherwise we do a
+quick 96x72 pixel diff against the last frame Claude checked. If enough changed, Claude gets the
+calibration photo and the new one and lists what's on the surface that wasn't there before. That list
+is the zone's state, and comparing it to the last list gives us what was added or removed. If the call
+fails or Claude says a hand is in the way, nothing gets updated and a later frame tries again.
 
-For every `settled` (or `patrol`) frame, after YOLO, each zone of that camera/preset goes through:
-
-  1. Occluded?  A *confident* YOLO person box (>= PERSON_SKIP_CONF) overlaps the zone -> skip, no LLM
-                call. Weaker YOLO guesses inside the zone are only passed to the LLM as "grain of
-                salt" hints, and the LLM reports "blocked" itself (better at hands seen from above).
-  2. Not calibrated -> this frame becomes the background (unless the LLM says a hand is in the way);
-                state = [] (nothing new).
-  3. Cheap pixel diff (crop vs the last LLM-checked frame, 96x72 grayscale, brightness-normalized).
-       below ZONE_CHANGE_FRAC -> nothing happened, no LLM call (the reference is NOT refreshed, so a
-                                slow change can't creep in unnoticed).
-       above                  -> LLM gets BACKGROUND + NOW -> list of objects not in the background.
-                                added/removed = that list vs the previous one -> item_added /
-                                item_removed events, new zone_state, this frame becomes the reference.
-  If the LLM call fails or is blocked, nothing is updated (same picture isn't retried for
-  LLM_RETRY_S), so a later frame retries against the same reference and no change is lost.
-
-Runs on its own worker thread (fed by pipeline.py) so 3-6 s LLM calls never delay YOLO on the
-frames behind them. One worker → zones are updated in frame order.
+Runs on its own thread so slow Claude calls don't hold up YOLO. One worker, so zones update in frame order.
 """
 
 import io
@@ -48,34 +31,34 @@ from server.db import get_db, record_metric
 
 log = logging.getLogger(__name__)
 
-# --- Config (override in .env) ---
-DIFF_KINDS = {"settled", "patrol"}                              # frames that may change zone state
-DIFF_SIZE = (96, 72)                                            # crops compared at this size (4:3)
-PIXEL_DELTA = int(os.getenv("ZONE_PIXEL_DELTA", 25))           # per-pixel change (0-255) that counts
-ZONE_CHANGE_FRAC = float(os.getenv("ZONE_CHANGE_FRAC", 0.01))   # fraction of changed pixels → "changed"
-# (measured on cam 2: quiet frames 0.000-0.002, a lighter removed 0.03 → 1% leaves margin for pens/pencils)
-PERSON_SKIP_CONF = float(os.getenv("PERSON_SKIP_CONF", 0.6))    # YOLO person this sure over a zone → skip w/o LLM
-ANY_ITEM = "anything"                                           # take-with entry: alert for ANY new object
+# Settings (can override in .env)
+DIFF_KINDS = {"settled", "patrol"}                              # only these frames can change zone state
+DIFF_SIZE = (96, 72)                                            # crops get shrunk to this before diffing
+PIXEL_DELTA = int(os.getenv("ZONE_PIXEL_DELTA", 25))           # how much a pixel (0-255) has to change to count
+ZONE_CHANGE_FRAC = float(os.getenv("ZONE_CHANGE_FRAC", 0.01))   # fraction of changed pixels that counts as a change
+# On cam 2 quiet frames were 0.000-0.002 and removing a lighter was 0.03, so 1% still catches pens.
+PERSON_SKIP_CONF = float(os.getenv("PERSON_SKIP_CONF", 0.6))    # YOLO person this sure over the zone means skip it
+ANY_ITEM = "anything"                                           # take-with entry that means remind about any new object
 DEFAULT_TAKE_WITH = [ANY_ITEM]
-LLM_RETRY_S = float(os.getenv("ZONE_LLM_RETRY_S", 60))   # same picture after a blocked/failed LLM call → wait this long
-# One confirmation look this long after each change, on a still frame, even if nothing moved since.
-# The first frame after a change is often taken just as the hand leaves; and since the pixel gate only
-# re-asks the LLM when the picture changes, a single wrong answer would otherwise stick forever. 0 = off.
+LLM_RETRY_S = float(os.getenv("ZONE_LLM_RETRY_S", 60))   # seconds before asking again about a blocked/failed picture
+# Second look this many seconds after a change, even if nothing moved since (0 turns it off).
+# The first frame is often taken right as the hand leaves, and since we only ask Claude again when
+# the picture changes, one wrong answer would stick forever.
 CONFIRM_S = float(os.getenv("ZONE_CONFIRM_S", 10))
-# "Camera moved → recalibrate" warning. Pixels alone can't tell a moved camera (0.54-0.92 different from the
-# calibration) from big objects covering a close-up surface (chess set + controller: 0.59). So: the picture must
-# be at least this different AND Claude's last MOVED_VOTES checks must all say the view itself changed (asked
-# in the same call that lists objects). One vote isn't enough: on ambiguous frames Claude's answer flips.
+# For the "camera moved, recalibrate" warning. Pixels alone can't tell a moved camera (0.54-0.92 different
+# from the calibration) from big objects on a close-up surface (a chess set and a controller gave 0.59).
+# So the picture has to be at least this different and Claude's last MOVED_VOTES answers all have to say
+# the view changed. One answer isn't enough because Claude flips on unclear frames.
 STALE_CALIB_FRAC = float(os.getenv("ZONE_STALE_CALIB_FRAC", 0.4))
 MOVED_VOTES = 2
 
-# zone id → (crop, ts) of the last LLM call that came back blocked/failed. With a frame every 5 s, a hand
-# resting on the desk (or a camera that's just covered) would otherwise cost an LLM call per frame.
+# Per zone, the (crop, ts) of the last Claude call that came back blocked or failed. With a frame every
+# 5 s, a hand resting on the desk or a covered camera would cost a Claude call on every frame without it.
 _last_unusable = {}
-_confirm_due = {}     # zone id → ts after which one confirmation LLM look is due
-_calib_diff = {}      # zone id → latest pixel diff vs the calibration (for the stale-calibration warning)
-_calib_cache = {}     # zone id → (calib frame id, calib crop), so the background isn't re-decoded per frame
-_moved_votes = {}     # zone id → Claude's last MOVED_VOTES answers to "did the camera move?" (newest last)
+_confirm_due = {}     # per zone, when the second look is due
+_calib_diff = {}      # per zone, the latest pixel diff vs the calibration photo
+_calib_cache = {}     # per zone, (calib frame id, calib crop) so we don't decode the calibration every frame
+_moved_votes = {}     # per zone, Claude's last MOVED_VOTES "did the camera move?" answers, newest last
 
 _q = queue.Queue()
 _worker = None
@@ -100,7 +83,7 @@ def queue_depth():
 
 
 def busy():
-    """True while any frame is queued OR mid-diff/LLM call (used by rules to wait for zones to settle)."""
+    """True while a frame is queued or still being checked. Rules uses this to wait for zones to settle."""
     return _q.unfinished_tasks > 0
 
 
@@ -128,7 +111,7 @@ def process_frame(frame, yolo):
 
     for z in zones:
         if is_zone_occluded(z, sure_persons, W, H):
-            log.info(f"[zones] '{z['name']}' occluded by a person in frame {frame['id']} → baseline frozen")
+            log.info(f"[zones] '{z['name']}' occluded by a person in frame {frame['id']}, baseline frozen")
             record_metric("zone_occluded", 1)
             continue
 
@@ -145,32 +128,31 @@ def process_frame(frame, yolo):
         calib_crop = cached[1]
         _note_calib_diff(z, diff_fraction(calib_crop, crop))
 
-        # Cheap gate: has the picture changed since the LLM last looked (the "checked" baseline)?
+        # Quick check first: has the picture changed since the last frame Claude looked at?
         base = get_baseline(z["id"]) or calib
         base_crop = crop_zone(Image.open(base["path"]).convert("RGB"), z)
         frac = diff_fraction(base_crop, crop)
         record_metric("zone_diff_frac", frac)
         confirming = False
-        # Very different from the calibration but not enough "did it move?" answers yet (e.g. after a server
-        # restart, nothing changing): ask Claude anyway, until MOVED_VOTES answers are in. Not while a
-        # confirmation look is pending: that one will give the next answer.
+        # If the picture is way off from the calibration but we don't have MOVED_VOTES answers yet (like right
+        # after a restart), ask Claude anyway. Skip this if a second look is already due since that will answer it.
         view_check = (_calib_diff[z["id"]] >= STALE_CALIB_FRAC and z["id"] not in _confirm_due
                       and len(_moved_votes.get(z["id"], [])) < MOVED_VOTES)
         if frac < ZONE_CHANGE_FRAC and view_check:
-            confirming = True     # no extra confirmation look scheduled for this one
+            confirming = True     # don't schedule a second look after this one
             log.info(f"[zones] '{z['name']}' {_calib_diff[z['id']]:.0%} different from the calibration "
-                     f"→ asking Claude whether the camera moved")
+                     f"asking Claude whether the camera moved")
         elif frac < ZONE_CHANGE_FRAC:
             due = _confirm_due.get(z["id"])
             if not (due and frame["ts"] >= due):
-                # Unchanged → keep the SAME baseline (refreshing it every quiet frame would let a slow change
-                # creep in unseen). Lighting drift eventually crosses the threshold → one LLM check → moves then.
+                # Nothing changed, so keep the same baseline. Refreshing it every quiet frame would let a slow
+                # change sneak in. Lighting drift eventually crosses the threshold and costs one Claude check.
                 log.info(f"[zones] '{z['name']}' unchanged (diff {frac:.3f} < {ZONE_CHANGE_FRAC})")
                 continue
             confirming = True
             log.info(f"[zones] '{z['name']}' CONFIRM: second look at a still frame after the last change")
         else:
-            log.info(f"[zones] '{z['name']}' CHANGED (diff {frac:.3f}) vs frame {base['frame_id']} → LLM vs calibration")
+            log.info(f"[zones] '{z['name']}' CHANGED (diff {frac:.3f}) vs frame {base['frame_id']}, LLM vs calibration")
         if _skip_llm_retry(z, crop):
             continue
         from server import llm
@@ -180,9 +162,9 @@ def process_frame(frame, yolo):
         if result is None or result["blocked"]:
             _last_unusable[z["id"]] = (crop, time.time())
             if result is None:
-                log.warning(f"[zones] LLM failed for '{z['name']}' — will retry on a later frame")
-            else:   # a hand/arm YOLO didn't catch is in the way → same as occluded
-                log.info(f"[zones] '{z['name']}' blocked (Claude) in frame {frame['id']} → baseline frozen")
+                log.warning(f"[zones] LLM failed for '{z['name']}', will retry on a later frame")
+            else:   # Claude saw a hand or arm that YOLO missed, so treat it like occluded
+                log.info(f"[zones] '{z['name']}' blocked (Claude) in frame {frame['id']}, baseline frozen")
                 record_metric("zone_occluded_llm", 1)
             continue
         _last_unusable.pop(z["id"], None)
@@ -192,7 +174,7 @@ def process_frame(frame, yolo):
         else:
             _confirm_due[z["id"]] = frame["ts"] + CONFIRM_S
 
-        # present = everything not in the calibrated background; added/removed = change vs last time
+        # present is everything that isn't in the calibration photo. added/removed compare it to last time.
         present = result["present"]
         added = [i for i in present if i not in known]
         removed = [i for i in known if i not in present]
@@ -203,7 +185,7 @@ def process_frame(frame, yolo):
         for item in removed:
             eid = rules.log_event("item_removed", zone_id=z["id"], item=item, frame_id=frame["id"],
                                   details={"zone": z["name"], "diff": round(frac, 3)})
-            rules.on_item_removed(z, item, frame, eid)   # alerts only while away
+            rules.on_item_removed(z, item, frame, eid)   # only alerts while away
         update_zone_state(z["id"], present, frame["id"])
         update_baseline(z["id"], frame["id"])
         log.info(f"[zones] '{z['name']}' now has: {present or 'nothing new'} (+{added} -{removed})")
@@ -228,27 +210,28 @@ def _log_if_stale(z, was_stale):
 
 
 def calib_status(zone_id):
-    """For the Home page camera cards: (latest diff vs calibration or None, camera moved?).
-    Moved = picture very different from the calibration AND Claude's last MOVED_VOTES answers all say the
-    view changed. Big objects covering the surface make the picture very different too, but Claude says no."""
+    """Returns (latest diff vs calibration or None, camera moved?) for the Home page camera cards.
+    We only say the camera moved when the picture is very different from the calibration and Claude's
+    last MOVED_VOTES answers all agree. Big objects on the surface change the picture a lot too, but
+    Claude says the view is the same for those."""
     d = _calib_diff.get(zone_id)
     votes = _moved_votes.get(zone_id, [])
     return d, (d is not None and d >= STALE_CALIB_FRAC and len(votes) == MOVED_VOTES and all(votes))
 
 
 def _skip_llm_retry(z, crop):
-    """True if the LLM already said blocked/failed for (almost) this exact picture less than LLM_RETRY_S ago."""
+    """True if Claude already came back blocked or failed on almost this same picture within LLM_RETRY_S."""
     prev = _last_unusable.get(z["id"])
     if prev and time.time() - prev[1] < LLM_RETRY_S and diff_fraction(prev[0], crop) < ZONE_CHANGE_FRAC:
-        log.info(f"[zones] '{z['name']}' same picture as the last blocked/failed LLM call → not asking again yet")
+        log.info(f"[zones] '{z['name']}' same picture as the last blocked/failed LLM call, not asking again yet")
         return True
     return False
 
 
 def _calibrate(z, frame, crop, hints=()):
-    """No calibration yet (new zone, or Recalibrate pressed): this frame is the BACKGROUND.
-    Everything visible now counts as background; later, anything not in it is reported as new.
-    One LLM call only to make sure no hand/arm is in the picture (and to log what the background has)."""
+    """No calibration yet (new zone or Recalibrate was pressed), so this frame becomes the background.
+    Everything visible now counts as background and later anything else gets reported as new. We still
+    make one Claude call to check that no hand is in the picture and to log what the background has."""
     from server import llm
     if _skip_llm_retry(z, crop):
         return
@@ -256,7 +239,7 @@ def _calibrate(z, frame, crop, hints=()):
     if result is None or result["blocked"]:
         _last_unusable[z["id"]] = (crop, time.time())
         log.info(f"[zones] '{z['name']}' calibration {'blocked' if result else 'failed'} "
-                 f"(frame {frame['id']}) → will retry on a later frame")
+                 f"(frame {frame['id']}), will retry on a later frame")
         return
     _last_unusable.pop(z["id"], None)
     db = get_db()
@@ -264,7 +247,7 @@ def _calibrate(z, frame, crop, hints=()):
     db.commit()
     db.close()
     update_baseline(z["id"], frame["id"])
-    update_zone_state(z["id"], [], frame["id"])   # nothing is "new" relative to itself
+    update_zone_state(z["id"], [], frame["id"])   # nothing is new compared to itself
     _calib_diff[z["id"]] = 0.0
     _moved_votes.pop(z["id"], None)
     log.info(f"[zones] '{z['name']}' CALIBRATED on frame {frame['id']} (background has: {result['present'] or 'nothing'})")
@@ -273,8 +256,9 @@ def _calibrate(z, frame, crop, hints=()):
 def diff_fraction(a, b):
     """Fraction of pixels that changed between two crops of the same zone.
 
-    Grayscale → DIFF_SIZE (96x72) → light blur (kills JPEG noise) → subtract each image's mean brightness
-    (so auto-exposure / a lamp turning on doesn't count as change) → |a-b| > PIXEL_DELTA.
+    Both get converted to grayscale, shrunk to 96x72 and lightly blurred to get rid of JPEG noise. We
+    subtract each image's mean brightness so auto-exposure or a lamp turning on doesn't count as a change,
+    then count the pixels that differ by more than PIXEL_DELTA.
     """
     def prep(im):
         g = im.convert("L").resize(DIFF_SIZE, Image.BILINEAR).filter(ImageFilter.GaussianBlur(1))
@@ -285,7 +269,7 @@ def diff_fraction(a, b):
 
 # ------------------------------------------------------------------ helpers
 def get_zones_for_cam(cam_id, preset=0):
-    """Zones of a camera/preset view; creates the full-frame zone on first use."""
+    """Zones for a camera or patrol preset. Makes the full-frame zone the first time it's needed."""
     db = get_db()
     q = "SELECT * FROM zones WHERE cam_id=? AND preset=?"
     rows = db.execute(q, (cam_id, preset)).fetchall()
@@ -301,7 +285,7 @@ def get_zones_for_cam(cam_id, preset=0):
 
 
 def ensure_camera_zones():
-    """At startup: every camera has its full-frame zone (so the Home page can name them)."""
+    """At startup, make sure every camera has its full-frame zone so the Home page can name it."""
     db = get_db()
     cam_ids = [r["id"] for r in db.execute("SELECT id FROM cameras ORDER BY id").fetchall()]
     db.close()
@@ -328,7 +312,7 @@ def jpeg_bytes(img):
 
 
 def _overlaps(zone, det, image_width, image_height):
-    """Does a YOLO box (pixels) overlap a zone (normalized)?"""
+    """True if a YOLO box in pixels overlaps a zone in 0-1 coordinates."""
     zx1, zy1 = zone['x'] * image_width, zone['y'] * image_height
     zx2, zy2 = (zone['x'] + zone['w']) * image_width, (zone['y'] + zone['h']) * image_height
     px1, py1, px2, py2 = det['bbox']
@@ -342,7 +326,7 @@ def is_zone_occluded(zone, yolo_detections, image_width, image_height):
 
 
 def get_calibration(zone):
-    """The zone's calibrated background frame: {"frame_id", "path"} or None."""
+    """The zone's calibration frame as {"frame_id", "path"}, or None."""
     if not zone.get("calib_frame_id"):
         return None
     db = get_db()
@@ -352,7 +336,7 @@ def get_calibration(zone):
 
 
 def get_baseline(zone_id):
-    """The clean baseline frame for a zone: {"frame_id", "path"} or None."""
+    """The last frame Claude checked for this zone as {"frame_id", "path"}, or None."""
     db = get_db()
     row = db.execute("SELECT b.frame_id, f.path FROM baselines b JOIN frames f ON b.frame_id=f.id "
                      "WHERE b.zone_id=?", (zone_id,)).fetchone()
@@ -377,7 +361,7 @@ def update_zone_state(zone_id, items, frame_id):
 
 
 def get_zone_state(zone_id):
-    """Latest zone state: {"items": [...], "ts", "frame_id"} or None."""
+    """Latest zone state as {"items": [...], "ts", "frame_id"}, or None."""
     db = get_db()
     row = db.execute("SELECT * FROM zone_states WHERE zone_id=? ORDER BY ts DESC LIMIT 1",
                      (zone_id,)).fetchone()
@@ -390,8 +374,8 @@ def get_zone_state(zone_id):
 
 
 def recalibrate(zone_id=None):
-    """Forget the calibrated background (one zone or all). The next clean frame becomes the new
-    background: clear the surface first, everything visible then counts as background."""
+    """Forget the calibration for one zone, or for all of them if zone_id is None. The next clean frame
+    becomes the new background, so clear the surface first."""
     db = get_db()
     if zone_id is None:
         n = db.execute("UPDATE zones SET calib_frame_id=NULL").rowcount

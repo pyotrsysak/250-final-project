@@ -1,5 +1,5 @@
 // Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
-// Shared by every page: formatting, event sentences, the top bar's home/away control, toasts.
+// Helpers every page uses: formatting, turning events into sentences, the home/away control in the top bar, and toasts.
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const fmtDist = m => m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`;
@@ -19,11 +19,11 @@ function ago(ts) {
     return d.toLocaleDateString([], {weekday: 'short', month: 'short', day: 'numeric'}) + ' ' + t;
 }
 const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit', second: '2-digit'});
-// Relative times live in [data-ago] spans and tick on their own, so lists don't need re-rendering.
+// Relative times go in [data-ago] spans that update every second, so lists don't have to be re-rendered.
 function tickAgo() { document.querySelectorAll('[data-ago]').forEach(el => { el.textContent = ago(+el.dataset.ago); }); }
 setInterval(tickAgo, 1000);
 
-// One event → a plain sentence. Routine noise (person seen/gone) is marked so feeds can hide it.
+// Turns an event into a sentence for the feed. Person seen/gone events are marked so the feed can hide them.
 function describe(e) {
     const d = e.details || {}, where = e.where ? esc(cap(e.where)) : 'a camera', item = esc(e.item || '');
     switch (e.type) {
@@ -72,7 +72,7 @@ async function toggleAway() {
     renderStatus(p.away, p);
     toast(p.away ? 'Away mode on: checking what you left behind' : 'Welcome back: away mode off');
 }
-// Pages that don't poll /api/live keep the top bar fresh with the small /api/away
+// Pages that don't poll /api/live use the smaller /api/away to keep the top bar up to date
 function pollStatus() {
     const go = async () => { try { const p = await (await fetch('/api/away')).json(); renderStatus(p.away, p); } catch (e) { console.error(e); } };
     go(); setInterval(go, 3000);

@@ -13,7 +13,7 @@ PUBLISH_INTERVAL = 30  # seconds
 
 
 def start_battery_publisher(mqtt_publish_fn):
-    """Start a background thread that publishes battery status via MQTT."""
+    """Starts a background thread that publishes the battery status over MQTT."""
 
     def _loop():
         while True:

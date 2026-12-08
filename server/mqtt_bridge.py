@@ -1,6 +1,6 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-"""MQTT bridge — subscribes to camera status, publishes commands and events."""
+"""MQTT bridge. Listens to camera status messages and publishes commands and events."""
 
 import os
 import json
@@ -29,7 +29,6 @@ _client = None
 def _on_connect(client, userdata, flags, reason_code, properties=None):
     if reason_code == 0:
         log.info("[mqtt] Connected to broker")
-        # Subscribe to all camera status topics
         client.subscribe("home/cam/+/status")
     else:
         log.error(f"[mqtt] Connection failed with code {reason_code}")
@@ -40,11 +39,10 @@ def _on_message(client, userdata, msg, properties=None):
         payload = json.loads(msg.payload.decode())
         log.debug(f"[mqtt] {msg.topic}: {payload}")
 
-        # Handle camera status updates
         if msg.topic.startswith("home/cam/") and msg.topic.endswith("/status"):
             cam_id = msg.topic.split("/")[2]
-            # Firmware publishes status *retained* with Last Will {"online":false}. Neither the LWT nor a stale
-            # retained copy (delivered on subscribe) means the camera is alive -> don't refresh last_seen.
+            # The firmware publishes status as retained, with a last will of {"online":false}. The last will and old
+            # retained copies we get on subscribe don't mean the camera is alive, so they don't update last_seen.
             if payload.get("online") is False or msg.retain:
                 log.info(f"[mqtt] cam {cam_id}: {'offline (last will)' if payload.get('online') is False else 'stale retained status ignored'}")
                 return

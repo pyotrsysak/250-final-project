@@ -1,13 +1,10 @@
 # Portions of this file were written with assistance from Claude (Anthropic). Reviewed and tested by the team.
 
-"""Telegram bot — answers commands (pull). Push alerts live in notify.py.
+"""Telegram bot. Answers commands and questions. Push alerts are sent from notify.py.
 
-Long polling: the bot makes outbound HTTPS requests to Telegram, so it works from any network
-(phone hotspot, home Wi-Fi, USC) with no port forwarding or public IP.
-
-Only allowlisted user IDs (TELEGRAM_ALLOWED_IDS in .env) get answers. Anyone else is ignored,
-but their ID is logged, which is also the easiest way to find your own ID: message the bot
-once and read the server log.
+It uses long polling, so it works from any network without port forwarding or a public IP.
+Only user IDs in TELEGRAM_ALLOWED_IDS get answers. Anyone else is ignored and their ID is logged,
+which is also the easiest way to find your own ID. Message the bot once and check the server log.
 """
 
 import asyncio
@@ -19,7 +16,7 @@ from server.notify import BOT_TOKEN, ALLOWED_IDS
 
 log = logging.getLogger(__name__)
 
-SNAP_TIMEOUT_S = 8          # how long /snap waits for the camera to send + YOLO to process
+SNAP_TIMEOUT_S = 8          # how long /snap waits for the photo to arrive and get processed (s)
 CAM_NAMES = {1: "cam1", 2: "cam2", 3: "cam3"}
 
 HELP = """Did I Forget It?
@@ -42,7 +39,7 @@ To get reminders automatically, share your live location with me once
 When you leave home I check what you left behind and remind you. I don't message you about where you are."""
 
 
-# ------------------------------------------------------------------ helpers
+# Helpers
 def _allowed(update):
     user = update.effective_user
     if user and user.id in ALLOWED_IDS:
@@ -54,7 +51,7 @@ def _allowed(update):
 
 
 def guarded(fn):
-    """Decorator: allowlist check + never let one handler's exception kill the bot."""
+    """Wraps a handler with the allowlist check and catches errors so one bad command can't crash the bot."""
     async def wrapper(update, context):
         if not _allowed(update):
             return
@@ -80,7 +77,7 @@ def _db():
 
 
 def _resolve_target(arg):
-    """'2' / 'cam2' / 'desk' → list of (cam_id, preset or None, zone row or None)."""
+    """Turns '2', 'cam2' or 'desk' into a list of (cam_id, preset, zone row). Preset and zone can be None."""
     db = _db()
     try:
         if not arg:
@@ -107,8 +104,8 @@ def _zones_for(cam_id, preset):
 
 
 def _now_photo(c):
-    """Photo for a camera view in an answer: what it sees right now (latest frame with nobody in it,
-    from the last 30 s), else the frame its item list came from (older, but it shows the items)."""
+    """Picks the photo to send for a camera. If it's online, use its latest frame with nobody in it
+    from the last 30 s. Otherwise use the frame its item list came from, which is older but shows the items."""
     if c.get("online"):
         db = _db()
         row = db.execute("SELECT path FROM frames WHERE cam_id=? AND preset IS ? AND person_present=0 AND ts > ? "
@@ -130,7 +127,7 @@ def _latest_frame_row(cam_id, preset=None):
     return dict(row) if row else None
 
 
-# ------------------------------------------------------------------ commands
+# Commands
 @guarded
 async def cmd_help(update, context):
     await update.message.reply_text(HELP)
@@ -169,7 +166,7 @@ async def cmd_status(update, context):
 
 @guarded
 async def cmd_snap(update, context):
-    """MQTT snap (+ patrol goto) → wait for the frame to arrive and be processed → reply photo."""
+    """Sends a snap over MQTT (and a goto first for patrol presets), waits for the frame, then replies with the photo."""
     from server import pipeline, mqtt_bridge
     from server.annotate import annotate
 
@@ -215,7 +212,7 @@ async def cmd_snap(update, context):
 
 @guarded
 async def cmd_where(update, context):
-    """/where keys: same answer as asking "where are my keys?" (log first, fresh look before "no")."""
+    """/where keys gives the same answer as asking "where are my keys?"."""
     if not context.args:
         await update.message.reply_text("Usage: /where <item>   e.g. /where keys\n(or just ask: where are my keys?)")
         return
@@ -275,7 +272,7 @@ async def cmd_sethome(update, context):
 
 @guarded
 async def on_location(update, context):
-    """Location messages AND live-location updates (Telegram sends those as edits of the message)."""
+    """Handles location messages and live location updates. Telegram sends live updates as edits of the message."""
     from server import location
     msg = update.effective_message
     loc = msg.location
@@ -285,20 +282,20 @@ async def on_location(update, context):
 
     if context.user_data.pop("await_home", False):
         location.set_home(loc.latitude, loc.longitude)
-        acc = f" (±{loc.horizontal_accuracy:.0f} m)" if loc.horizontal_accuracy else ""
+        acc = f" (accurate to about {loc.horizontal_accuracy:.0f} m)" if loc.horizontal_accuracy else ""
         await say(f"Home set{acc}. Now share your live location with me "
                   f"(paperclip, then Location, then Share My Live Location, until I turn it off) "
                   f"and I'll notice when you leave.")
         return
 
-    # Live location: still live until the original message date + live_period
+    # A live location stays live until the original message date plus live_period
     live_until = msg.date.timestamp() + loc.live_period if loc.live_period else None
     event, dist = location.on_location(user.id, name, loc.latitude, loc.longitude,
                                        accuracy=loc.horizontal_accuracy, live_until=live_until)
     if event == "no_home":
         await say("I don't know where home is yet: send /sethome first.")
-    # Everything else is silent on purpose: this app is about your stuff, not your whereabouts. Leaving only
-    # shows up as the forgotten-item reminder (if anything was left); /status shows the distance if needed.
+    # Other location updates don't get a reply. The app is about your stuff, not where you are.
+    # Leaving only shows up as a forgotten-item reminder, and /status shows the distance.
 
 
 @guarded
@@ -324,7 +321,7 @@ async def cmd_recalibrate(update, context):
 
 @guarded
 async def cmd_testalert(update, context):
-    """Exercise the real push path (notify.py), not just a reply."""
+    """Sends a test alert through the same path as real alerts in notify.py."""
     from server import notify
     row = None
     for cam_id in CAM_NAMES:
@@ -336,9 +333,9 @@ async def cmd_testalert(update, context):
     await update.message.reply_text("Queued a test alert to everyone on the allowlist.")
 
 
-# ------------------------------------------------------------------ questions ("where are my keys?")
-# Claude only routes the question (intent / item / camera); every answer below comes from SQLite
-# (server/items.py) or, before saying "no", from a fresh photo + llm.look_for.
+# Questions like "where are my keys?"
+# Claude only figures out the intent, item and camera. The answers come from SQLite (items.py),
+# or from a fresh photo and llm.look_for before we answer no.
 EXAMPLES = """Ask me things like:
 • where are my keys?
 • is my calculator on the desk?
@@ -348,7 +345,7 @@ EXAMPLES = """Ask me things like:
 
 
 def _when(ts):
-    """'3:29 PM' today, 'yesterday 3:29 PM', 'Sat 3:29 PM' (within a week), else 'Dec 1 3:29 PM'."""
+    """Formats a time as '3:29 PM' for today, 'yesterday 3:29 PM', 'Sat 3:29 PM' within a week, or 'Dec 1 3:29 PM'."""
     if not ts:
         return "?"
     d, now = time.localtime(ts), time.localtime()
@@ -378,7 +375,7 @@ def _was(item):
 
 
 def _a(item):
-    """'a pen' / 'an id card' / 'keys' (never 'a keys')."""
+    """Article for an item, like 'a pen' or 'an id card'. Plurals like 'keys' get none."""
     return "" if _plural(item) else ("an " if item[:1] in "aeiou" else "a ")
 
 
@@ -399,7 +396,7 @@ async def _send(update, text, photo_path=None):
 
 
 def _match_camera(name, cams):
-    """Claude's camera field ('desk', 'desk (camera 3)', 'camera 3') → a cameras() entry or None."""
+    """Matches Claude's camera field, like 'desk', 'desk (camera 3)' or 'camera 3', to a cameras() entry. None if no match."""
     import re
     n = re.sub(r"\s*\(.*\)", "", (name or "").lower()).strip()
     if not n:
@@ -414,8 +411,8 @@ def _match_camera(name, cams):
 
 
 async def _fresh_looks(item, targets):
-    """Snap each online target camera, then ask Claude whether the item is in the new photo.
-    Returns [(camera, photo_path or None, {"present", "where"} or None)]."""
+    """Snaps each target camera and asks Claude if the item is in the new photo.
+    Returns a list of (camera, photo_path, result). The result has "present" and "where". Path and result can be None."""
     from server import mqtt_bridge, pipeline, llm
     t0 = time.time()
     for c in targets:
@@ -435,7 +432,7 @@ async def _fresh_looks(item, targets):
 
 
 async def _answer_item(update, intent, item, cam):
-    """One item question → reply (text + photo). intent: where / is_on / taken / brought."""
+    """Answers a question about one item with text and a photo. intent is where, is_on, taken or brought."""
     from server import items
     db = _db()
     st = items.status(item, db)
@@ -474,17 +471,17 @@ async def _answer_item(update, intent, item, cam):
             await _send(update, f"I've never seen {_a(item)}{item} put down on any camera.")
         return
 
-    # where / is_on: answer from the log when it lists the item…
+    # For where and is_on, answer from the log if it has the item
     if here_live:
         for h in here_live:
             text = (f"Yes, your {item} {_is(item)} on {P(h['name'])}" if intent == "is_on" else f"Your {item} {_is(item)} on {P(h['name'])}")
             await _send(update, f"{text} (there since {_when(h['since'])}).", _now_photo(h))
         return
 
-    # …otherwise take a fresh look before saying "no" (it may have been named differently, or missed)
+    # Otherwise take a fresh look before saying no. The item might have been missed or logged under another name.
     targets = [c for c in ([cam] if cam else cams) if c["online"]]
     looks = []
-    if targets:   # no "taking a look…" message: "fresh look" is only said when it finds the item
+    if targets:   # no "taking a look" message, we only mention the fresh look if it finds the item
         await update.message.reply_chat_action("upload_photo")
         looks = await _fresh_looks(item, targets)
     found = [(c, path, r) for c, path, r in looks if r and r["present"]]
@@ -515,8 +512,8 @@ async def _answer_item(update, intent, item, cam):
                      + ("" if h["online"] else ", camera offline now") + ").")
         photo = photo or _now_photo(h)
     if not here and not elsewhere:
-        # Photo: the last time it was seen (where you left it), not the fresh photo of the spot without it.
-        # The fresh photo is only the fallback when there's no last-seen photo.
+        # Show the photo from when it was last seen since that shows where you left it.
+        # The fresh photo is only used if there's no last-seen photo.
         ls = st["last_seen"]
         pic = " (photo)" if ls and ls["path"] else ""
         if removed:
@@ -536,7 +533,7 @@ async def _answer_what_on(update, cam, cams):
     P = items.place
     for c in ([cam] if cam else cams):
         if not c["online"] and not cam:
-            continue                                   # "what did I leave behind?" → live cameras only
+            continue                                   # for "what did I leave behind?" only list live cameras
         names = [i + (" (core item)" if i in core else "") for i in c["items"]]
         text = (f"On {P(c['name'])} now: {', '.join(names)}." if names else f"Nothing on {P(c['name'])} right now.")
         if not c["online"]:
@@ -548,7 +545,7 @@ async def _answer_what_on(update, cam, cams):
 
 @guarded
 async def on_text(update, context):
-    """Free-text question → Claude routes it (intent, items, camera) → answered from the log."""
+    """Handles free-text questions. Claude picks out the intent, items and camera, then we answer from the log."""
     from server import items, llm
     text = (update.message.text or "").strip()
     db = _db()
@@ -561,7 +558,7 @@ async def on_text(update, context):
         await update.message.reply_text("Sorry, I couldn't read that one (Claude didn't answer). " + EXAMPLES)
         return
     cam = _match_camera(q["camera"], cams)
-    log.info(f"[bot] question {text!r} → {q} (camera: {cam['name'] if cam else 'any'})")
+    log.info(f"[bot] question {text!r} parsed as {q} (camera: {cam['name'] if cam else 'any'})")
     if q["intent"] == "what_on":
         await _answer_what_on(update, cam, cams)
     elif q["intent"] == "other" or not q["items"]:
@@ -574,14 +571,14 @@ async def on_text(update, context):
             await _answer_item(update, q["intent"], item, cam)
 
 
-# ------------------------------------------------------------------ startup
+# Startup
 def start_bot():
     """Start the bot with long polling in a background thread."""
     if not BOT_TOKEN:
         log.warning("[bot] No TELEGRAM_BOT_TOKEN set, bot disabled.")
         return None
     if not ALLOWED_IDS:
-        log.warning("[bot] TELEGRAM_ALLOWED_IDS is empty — the bot will ignore everyone. "
+        log.warning("[bot] TELEGRAM_ALLOWED_IDS is empty, so the bot will ignore everyone. "
                     "Message it once and copy your ID from the 'unauthorized user' log line.")
 
     from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters
@@ -597,7 +594,7 @@ def start_bot():
     app.add_handler(MessageHandler(filters.LOCATION, on_location))   # also matches live-location edits
 
     def _run():
-        # Non-main thread: needs its own event loop, and can't install signal handlers.
+        # This runs off the main thread, so it needs its own event loop and can't install signal handlers.
         asyncio.set_event_loop(asyncio.new_event_loop())
         log.info("[bot] Starting Telegram bot (long polling)...")
         app.run_polling(drop_pending_updates=True, stop_signals=None)
