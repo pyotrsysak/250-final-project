@@ -135,7 +135,7 @@ async def cmd_help(update, context):
 
 @guarded
 async def cmd_status(update, context):
-    from server import rules, pipeline
+    from server import rules
     import psutil
     db = _db()
     cams = db.execute("SELECT * FROM cameras ORDER BY id").fetchall()
@@ -160,7 +160,6 @@ async def cmd_status(update, context):
     batt = psutil.sensors_battery()
     if batt:
         lines.append(f"Laptop {batt.percent:.0f}% {'(charging)' if batt.power_plugged else '(on battery)'}")
-    lines.append(f"YOLO queue: {pipeline.queue_depth()}")
     await update.message.reply_text("\n".join(lines))
 
 
@@ -281,9 +280,14 @@ async def on_location(update, context):
     say = lambda text: context.bot.send_message(chat_id=msg.chat_id, text=text)
 
     if context.user_data.pop("await_home", False):
+        from server import rules
         location.set_home(loc.latitude, loc.longitude)
+        # You're standing at home when you set it, so you're home now
+        was_away = rules.status()["away"]
+        rules.go_home(reason="sethome")
         acc = f" (accurate to about {loc.horizontal_accuracy:.0f} m)" if loc.horizontal_accuracy else ""
-        await say(f"Home set{acc}. Now share your live location with me "
+        back = " Away mode is OFF." if was_away else ""
+        await say(f"Home set{acc}.{back} Now share your live location with me "
                   f"(paperclip, then Location, then Share My Live Location, until I turn it off) "
                   f"and I'll notice when you leave.")
         return

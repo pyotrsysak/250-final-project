@@ -118,7 +118,10 @@ def go_away(reason="departure", t0=None, clear_for=None, extra=None):
     global _away_mode, _away_since, _armed_at, _present, _all_clear_since
     t0 = t0 or time.time()
     with _lock:
-        if _away_mode:
+        # Sending /away while already away counts as leaving again and checks the cameras again. Before,
+        # it did nothing but the bot still said "checking your cameras", so no reminder came.
+        # Location and camera departures still only fire once.
+        if _away_mode and reason != "manual":
             return
         _away_mode, _away_since = True, t0
         _trip_reminded.clear()      # every departure reminds again, even 2 min after the last one
