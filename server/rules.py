@@ -6,7 +6,8 @@ Every rule logs an event to SQLite and MQTT, but only a few send a Telegram aler
 items when you leave, motion while you're away, an item taken while you're away, and the laptop getting
 unplugged or low on battery while you're away. Intrusion is any motion frame from a camera while away.
 YOLO seeing a person only changes the wording of the alert. Forgotten-item reminders go out once per
-item every time you leave, and other alerts are limited to once per ALERT_COOLDOWN_SECONDS.
+item every time you leave, low battery once per trip, and other alerts are limited to once per
+ALERT_COOLDOWN_SECONDS.
 
 Departure usually comes from phone location (location.py), /away, or the dashboard button. There's also
 a camera-based version that's off by default. Cameras only send frames when something moves, so a plain
@@ -55,6 +56,7 @@ _all_clear_since = None       # when every online camera's last frame first had 
 _cam_view = {}                # per camera, its last frame as {"ts", "person", "kind", "frame_id"}
 _cooldowns = {}               # last alert time for each (type, key, item)
 _last_plugged = None
+_battery_low_sent = False     # low battery alert already sent this trip
 _worker = None
 
 
@@ -335,14 +337,19 @@ def check_intrusion(frame, yolo, person_conf=None):
 
 
 def check_battery():
-    """Laptop battery, our virtual sensor. Alerts if it gets unplugged or runs low while away."""
-    global _last_plugged
+    """Laptop battery, our virtual sensor. Alerts if it gets unplugged or runs low while away.
+    Low battery only alerts once per trip. It used to repeat every 5 min, and a laptop left low over a few
+    days sent 184 of them. It can alert again after it's been plugged in or charged back above the limit."""
+    global _last_plugged, _battery_low_sent
     import psutil
     batt = psutil.sensors_battery()
     if batt is None:
         return
     plugged = bool(batt.power_plugged)
     was_plugged, _last_plugged = _last_plugged, plugged
+    low = not plugged and batt.percent <= BATTERY_LOW_PCT
+    if not _away_mode or not low:
+        _battery_low_sent = False
     if not _away_mode:
         return
     from server import notify
@@ -350,8 +357,8 @@ def check_battery():
         _set_cooldown('unplugged', None, None)
         eid = log_event('unplugged', details={"pct": batt.percent})
         notify.send_alert(f"Laptop unplugged while you're away (battery {batt.percent:.0f}%).", event_id=eid)
-    if not plugged and batt.percent <= BATTERY_LOW_PCT and not _in_cooldown('battery_low', None, None):
-        _set_cooldown('battery_low', None, None)
+    if low and not _battery_low_sent:
+        _battery_low_sent = True
         eid = log_event('battery_low', details={"pct": batt.percent})
         notify.send_alert(f"Laptop battery low ({batt.percent:.0f}%) while you're away.", event_id=eid)
 
